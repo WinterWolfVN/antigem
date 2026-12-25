@@ -1,5 +1,6 @@
 package ai.antigem.ui.claude
 
+import ai.antigem.data.clipboard.SafeClipboard
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -69,9 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -97,6 +96,17 @@ import ai.antigem.theme.QuotaGreen
 import ai.antigem.theme.QuotaRed
 import ai.antigem.ui.components.ClaudeAccent
 import ai.antigem.i18n.L
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import ai.antigem.ui.settings.SettingsSection
+import ai.antigem.ui.settings.search.searchableSetting
+import ai.antigem.ui.components.LocalTalkBackOn
+import ai.antigem.ui.components.a11yMinTouchTarget
 
 private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api"
 
@@ -146,6 +156,9 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
     val backend = deps.backend
     val context = LocalContext.current
     val providers by backend.providers.collectAsState()
+    val claudeSettings by deps.config.settings.collectAsState()
+    val settingsError by deps.config.settingsError.collectAsState()
+    val savingTimeout by deps.config.savingTimeout.collectAsState()
     val settingsEndpoint by backend.settingsEndpoint.collectAsState()
     val conflicts by backend.settingsConflicts.collectAsState()
     var editing by remember { mutableStateOf<ClaudeProvider?>(null) }
@@ -155,13 +168,32 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
     var restarting by remember { mutableStateOf(false) }
     val testing = remember { mutableStateMapOf<String, Boolean>() }
     val results = remember { mutableStateMapOf<String, ClaudeProviderTestResult>() }
-    LaunchedEffect(Unit) { backend.refreshProviders() }
+    LaunchedEffect(Unit) {
+        backend.refreshProviders()
+        deps.config.loadSettings()
+    }
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
 
     Text(L.claude.providers.otherAnthropicCompatibleApis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
     Text(
         L.claude.providers.openrouterKimiDeepseekZAiTheir,
         fontSize = 11.5.sp, color = muted
+    )
+    ai.antigem.ui.agents.AgentTimeoutCard(
+        seconds = deps.config.apiTimeoutSec(claudeSettings),
+        presets = listOf(0, 90, 180, 300, 900, 1800),
+        zeroLabel = L.agents.timeout.default10Min,
+        accent = ClaudeAccent,
+        subtitle = L.claude.providers.responseTimeoutHint,
+        saving = savingTimeout || (claudeSettings == null && settingsError == null),
+        onSelect = { deps.config.setApiTimeoutSec(it) },
+        modifier = Modifier.searchableSetting(
+            SettingsSection.CLAUDE_PAGE,
+            L.agents.timeout.responseTimeout,
+            hint = L.claude.providers.responseTimeoutHint,
+            keywords = "timeout api_timeout_ms wait seconds slow model",
+            page = "PROVIDERS"
+        )
     )
     // Claude Code speaks only Anthropic's API: other providers work better in OpenCode
     val oc = ai.antigem.ui.components.OpenCodeAccent
@@ -187,6 +219,7 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
                     importing = true
                     backend.importSettingsProvider { err ->
                         importing = false
+                        if (err == null) deps.config.loadSettings()
                         Toast.makeText(context, err ?: L.claude.providers.movedIntoAProvider, Toast.LENGTH_SHORT).show()
                     }
                 }) { Text(if (importing) L.claude.providers.moving else L.claude.providers.moveIntoAProvider, color = ClaudeAccent) }
@@ -201,7 +234,12 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
     }
 
     // quick start
-    Text(L.claude.providers.addAProvider, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+    Text(
+        L.claude.providers.addAProvider, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp,
+        modifier = Modifier.searchableSetting(
+            SettingsSection.CLAUDE_PAGE, L.claude.providers.addAProvider, keywords = "openrouter kimi deepseek api endpoint", page = "PROVIDERS"
+        )
+    )
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         PRESETS.filter { it.label != "OpenRouter" || providers.none { p -> p.openrouter } }.forEach { preset ->
             OutlinedButton(onClick = { editing = preset.provider }) { Text("+ ${preset.label}") }
@@ -266,8 +304,8 @@ fun ProvidersPage(deps: ClaudeSettingsDeps) {
                         restarting = false
                         savedProvider = null
                         val msg = err?.let { L.claude.providers.couldNotRestartValue(it) } ?: buildString {
-                            append(if (restarted == 0) L.claude.providers.noRunningChatNeededARestart else L.claude.providers.restartedRestartedChatValue(restarted, if (restarted == 1) "" else "s"))
-                            if (busy > 0) append(L.claude.providers.busyStillReplyingRestartValueWhen(busy, if (busy == 1) "it" else "them"))
+                            append(if (restarted == 0) L.claude.providers.noRunningChatNeededARestart else L.claude.providers.restartedChats(restarted))
+                            if (busy > 0) append(L.claude.providers.stillReplyingRestartWhenDone(busy))
                         }
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
@@ -401,7 +439,7 @@ private fun parsePairs(text: String, separator: Char, what: String): Pair<Map<St
     val out = linkedMapOf<String, String>()
     text.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
         val i = line.indexOf(separator)
-        if (i <= 0) return emptyMap<String, String>() to L.claude.providers.whatLineMustLookLikeName(what, line, separator, if (separator == ':') " value" else "value")
+        if (i <= 0) return emptyMap<String, String>() to L.claude.providers.lineMustLookLike(what, line, if (separator == ':') L.claude.providers.nameColonValue else L.claude.providers.nameSeparatorValue(separator))
         out[line.substring(0, i).trim()] = line.substring(i + 1).trim()
     }
     return out to null
@@ -617,8 +655,8 @@ private fun ProviderEditor(
                                 placeholder = { Text("https://api.example.com/v1/models") }, modifier = Modifier.fillMaxWidth()
                             )
                         } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Switch(checked = freeOnly, onCheckedChange = { freeOnly = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent))
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(freeOnly, { freeOnly = it })) {
+                                Switch(checked = freeOnly, onCheckedChange = { freeOnly = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent), modifier = Modifier.mergedIntoRow())
                                 Spacer(Modifier.width(10.dp))
                                 Text(L.claude.providers.onlyFreeModelsThatCanCall, fontSize = 12.5.sp)
                             }
@@ -681,8 +719,8 @@ private fun ProviderEditor(
                                 TextButton(enabled = !testing, onClick = { runTest(m.id) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)) {
                                     Text(L.claude.providers.test, color = ClaudeAccent, fontSize = 12.sp)
                                 }
-                                IconButton(onClick = { editingModel = m }, modifier = Modifier.size(32.dp)) { Icon(Icons.Outlined.Edit, L.claude.providers.editModel, Modifier.size(16.dp)) }
-                                IconButton(onClick = { models = models - m }, modifier = Modifier.size(32.dp)) { Icon(Icons.Outlined.Close, L.claude.providers.removeModel, Modifier.size(16.dp)) }
+                                IconButton(onClick = { editingModel = m }, modifier = Modifier.a11yMinTouchTarget(LocalTalkBackOn.current).size(32.dp)) { Icon(Icons.Outlined.Edit, L.claude.providers.editModel, Modifier.size(16.dp)) }
+                                IconButton(onClick = { models = models - m }, modifier = Modifier.a11yMinTouchTarget(LocalTalkBackOn.current).size(32.dp)) { Icon(Icons.Outlined.Close, L.claude.providers.removeModel, Modifier.size(16.dp)) }
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -711,7 +749,7 @@ private fun ProviderEditor(
                             L.claude.providers.sonnetOpusAndSubagentRequestsAre,
                             fontSize = 11.sp, color = muted
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(sendThinking, { sendThinking = it })) {
                             Column(Modifier.weight(1f)) {
                                 Text(L.claude.providers.sendAThinkingBudget, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                 Text(
@@ -719,7 +757,7 @@ private fun ProviderEditor(
                                     fontSize = 11.sp, color = muted
                                 )
                             }
-                            Switch(checked = sendThinking, onCheckedChange = { sendThinking = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent))
+                            Switch(checked = sendThinking, onCheckedChange = { sendThinking = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent), modifier = Modifier.mergedIntoRow())
                         }
                         if (sendThinking) {
                             OutlinedTextField(
@@ -750,12 +788,12 @@ private fun ProviderEditor(
                             modifier = Modifier.fillMaxWidth(),
                             supportingText = { Text(L.claude.providers.rateLimitsRejectedKeysAndNetwork) }
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(disableBetas, { disableBetas = it })) {
                             Column(Modifier.weight(1f)) {
                                 Text(L.claude.providers.disableExperimentalBetas, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                 Text(L.claude.providers.turnOnIfTheProviderAnswers, fontSize = 11.sp, color = muted)
                             }
-                            Switch(checked = disableBetas, onCheckedChange = { disableBetas = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent))
+                            Switch(checked = disableBetas, onCheckedChange = { disableBetas = it }, colors = SwitchDefaults.colors(checkedTrackColor = ClaudeAccent), modifier = Modifier.mergedIntoRow())
                         }
                     }
 
@@ -923,12 +961,14 @@ private fun FetchedModelsDialog(
                         val added = m.id in existing
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                                .clickable(enabled = !added) { picked = if (m.id in picked) picked - m.id else picked + m.id },
+                                .clickable(enabled = !added) { picked = if (m.id in picked) picked - m.id else picked + m.id }
+                                .semantics { role = Role.Checkbox; toggleableState = ToggleableState(added || m.id in picked) },
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
                                 checked = added || m.id in picked, onCheckedChange = null, enabled = !added,
-                                colors = CheckboxDefaults.colors(checkedColor = ClaudeAccent)
+                                colors = CheckboxDefaults.colors(checkedColor = ClaudeAccent),
+                                modifier = Modifier.mergedIntoRow()
                             )
                             Spacer(Modifier.width(6.dp))
                             Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
@@ -995,7 +1035,6 @@ private fun ModelIdField(
 /** The request and the raw answer of a model fetch, so a server problem can be told from an app problem. */
 @Composable
 private fun RawResponseDialog(raw: ClaudeFetchRaw, onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
     val verdict = when {
@@ -1025,7 +1064,7 @@ private fun RawResponseDialog(raw: ClaudeFetchRaw, onDismiss: () -> Unit) {
                 Text(L.claude.providers.httpStatusEntriesListedKeptKept(raw.status, raw.entries, raw.kept), fontSize = 11.sp, color = muted)
                 if (raw.pages > 0) {
                     Text(
-                        L.claude.providers.pagesPageValueReadPaginationValue2(raw.pages, if (raw.pages == 1) "" else "s", raw.pagination.ifBlank { "none" }),
+                        L.claude.providers.pagesReadPagination(raw.pages, raw.pagination.ifBlank { "none" }),
                         fontSize = 11.sp, color = muted
                     )
                 }
@@ -1040,8 +1079,7 @@ private fun RawResponseDialog(raw: ClaudeFetchRaw, onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
-                clipboard.setText(AnnotatedString(text))
-                Toast.makeText(context, L.common.copied, Toast.LENGTH_SHORT).show()
+                if (SafeClipboard.copy(context, "Raw response", text)) Toast.makeText(context, L.common.copied, Toast.LENGTH_SHORT).show()
             }) { Icon(Icons.Outlined.ContentCopy, null, Modifier.size(14.dp), tint = ClaudeAccent); Spacer(Modifier.width(6.dp)); Text(L.common.copy, color = ClaudeAccent) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(L.common.close) } }
@@ -1138,7 +1176,7 @@ private fun ModelsMappingDialog(
                 }
                 Text(
                     when (m.pagination) {
-                        "" -> L.claude.providers.detectedFromTheFirstAnswerHas((raw?.takeIf { it.pages > 0 }?.let { " Last fetch: ${it.pages} page(s), ${it.pagination.ifBlank { "none" }}." } ?: ""))
+                        "" -> L.claude.providers.detectedFromTheFirstAnswerHas((raw?.takeIf { it.pages > 0 }?.let { L.claude.providers.lastFetchPages(it.pages, it.pagination.ifBlank { "none" }) } ?: ""))
                         "none" -> L.claude.providers.onlyTheFirstPageIsRead
                         "cursor" -> L.claude.providers.whileTheFlagIsTrueThe
                         "token" -> L.claude.providers.theNextRequestSendsTheToken

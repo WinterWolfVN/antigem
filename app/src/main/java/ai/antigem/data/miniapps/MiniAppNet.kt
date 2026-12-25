@@ -5,6 +5,7 @@ import android.util.Base64
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import ai.antigem.data.http.HttpReason
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
@@ -123,7 +124,9 @@ object MiniAppNet {
 
     private val streams = ConcurrentHashMap<String, PendingBody>()
     private val calls = ConcurrentHashMap<String, Pair<String, Call>>() // rid → (pageId, call)
-    private val sockets = ConcurrentHashMap<String, Pair<String, WebSocket>>() // sid → (pageId, socket)
+    // "<pageId>/<sid>" → (pageId, socket): the page picks the sid, so it is only unique within that page (another app's
+    // page could otherwise send on, close or replace this one's socket)
+    private val sockets = ConcurrentHashMap<String, Pair<String, WebSocket>>()
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
     private var userAgent: String? = null
 
@@ -327,12 +330,13 @@ object MiniAppNet {
                 return error(403, "Blocked")
             }
         }
+        var opened: Response? = null
         return try {
             val b = Request.Builder().url(url).tag(Owner::class.java, Owner(context, app))
             if (system) b.tag(SystemRequest::class.java, SystemRequest)
             request.requestHeaders?.forEach { (k, v) -> if (!k.equals("accept-encoding", true)) runCatching { b.header(k, v) } }
             if (request.requestHeaders?.keys?.none { it.equals("user-agent", true) } != false) b.header("User-Agent", ua(context))
-            val response = (if (system) systemClient(context, app) else client(context, app)).newCall(b.build()).execute()
+            val response = (if (system) systemClient(context, app) else client(context, app)).newCall(b.build()).execute().also { opened = it }
             val type = response.header("Content-Type").orEmpty()
             val mime = type.substringBefore(';').trim().ifBlank { guessMime(url.encodedPath) }
             val charset = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE).find(type)?.groupValues?.get(1)?.trim()
@@ -345,8 +349,10 @@ object MiniAppNet {
             // anything that came through here may be embedded by the app
             headers["Cross-Origin-Resource-Policy"] = "cross-origin"
             val code = response.code.let { if (it in 300..399 || it !in 100..599) 502 else it }
-            WebResourceResponse(mime, charset, code, response.message.ifBlank { "OK" }, headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
+            val reason = if (response.code == code) HttpReason.safe(response.message, code) else HttpReason.of(code)
+            WebResourceResponse(mime, charset, code, reason, headers, response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0)))
         } catch (e: Exception) {
+            runCatching { opened?.close() }
             log("Failed to load $raw: ${e.message}")
             error(502, "Network error")
         }
@@ -370,6 +376,8 @@ object MiniAppNet {
     /** p: {sid, url, protocols: []}. Events go to [emit] as ("ws", {sid, t: open|msg|close|error, ...}). */
     fun wsOpen(context: Context, app: MiniApp, pageId: String, p: JSONObject, emit: (JSONObject) -> Unit) {
         val sid = p.getString("sid")
+        val key = "$pageId/$sid"
+        if (sockets.containsKey(key)) throw MiniAppError("InvalidStateError", "WebSocket $sid is already open")
         val raw = p.optString("url")
         val httpUrl = raw.replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://").replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://").toHttpUrlOrNull()
             ?: throw MiniAppError("SyntaxError", "Invalid WebSocket URL: $raw")
@@ -389,25 +397,25 @@ object MiniAppNet {
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) = emit(JSONObject().put("sid", sid).put("t", "msg").put("b64", bytes.base64()))
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                sockets.remove(sid); emit(JSONObject().put("sid", sid).put("t", "close").put("code", code).put("reason", reason).put("clean", true))
+                sockets.remove(key); emit(JSONObject().put("sid", sid).put("t", "close").put("code", code).put("reason", reason).put("clean", true))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                sockets.remove(sid)
+                sockets.remove(key)
                 emit(JSONObject().put("sid", sid).put("t", "error").put("message", t.message.orEmpty()))
                 emit(JSONObject().put("sid", sid).put("t", "close").put("code", 1006).put("reason", "").put("clean", false))
             }
         })
-        sockets[sid] = pageId to ws
+        sockets[key] = pageId to ws
     }
 
-    fun wsSend(p: JSONObject) {
-        val ws = sockets[p.optString("sid")]?.second ?: throw MiniAppError("InvalidStateError", "WebSocket is not open")
+    fun wsSend(pageId: String, p: JSONObject) {
+        val ws = sockets["$pageId/${p.optString("sid")}"]?.second ?: throw MiniAppError("InvalidStateError", "WebSocket is not open")
         if (p.has("b64")) ws.send(Base64.decode(p.getString("b64"), Base64.DEFAULT).toByteString()) else ws.send(p.optString("text"))
     }
 
-    fun wsClose(p: JSONObject) {
+    fun wsClose(pageId: String, p: JSONObject) {
         val code = p.optInt("code", 1000)
-        sockets[p.optString("sid")]?.second?.close(if (code == 1000 || code in 3000..4999) code else 1000, p.optString("reason").take(120).ifEmpty { null })
+        sockets["$pageId/${p.optString("sid")}"]?.second?.close(if (code == 1000 || code in 3000..4999) code else 1000, p.optString("reason").take(120).ifEmpty { null })
     }
 
     /** A page closed: cancel its requests, unread bodies and sockets. */

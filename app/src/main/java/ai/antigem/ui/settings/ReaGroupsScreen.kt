@@ -18,6 +18,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,7 +30,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.antigem.data.rea.ReaManager
 import ai.antigem.theme.QuotaGreen
+import ai.antigem.ui.components.mergedIntoRow
 import ai.antigem.i18n.L
+import ai.antigem.ui.settings.search.searchableSetting
 
 /**
  * Settings → REA → Tool groups: the groups of REA tools that REA MCP servers show. Built-in groups come with the
@@ -115,10 +122,13 @@ private fun GroupList(
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(enabled = state.groups.isNotEmpty() || state.filesReady, onClick = { onDialog(GroupDialog.Create) }) {
+                        Button(modifier = Modifier.searchableSetting(
+                            SettingsSection.REA_GROUPS, L.settings.reaGroups.newGroup, hint = L.settings.reaGroups.eachReaMcpServerLetsThe, keywords = "create add tool group"
+                        ), enabled = state.groups.isNotEmpty() || state.filesReady, onClick = { onDialog(GroupDialog.Create) }) {
                             Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(L.settings.reaGroups.newGroup)
                         }
-                        OutlinedButton(enabled = !state.busy && state.usable, onClick = ReaManager::refreshTools) { Text(L.settings.reaGroups.refreshTools) }
+                        OutlinedButton(modifier = Modifier.searchableSetting(SettingsSection.REA_GROUPS, L.settings.reaGroups.refreshTools, keywords = "reload tool list"),
+                            enabled = !state.busy && state.usable, onClick = ReaManager::refreshTools) { Text(L.settings.reaGroups.refreshTools) }
                     }
                     if (state.task == "tools") LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -152,7 +162,8 @@ private fun GroupList(
         }
         if (state.defaultGroups.isNotEmpty()) {
             item {
-                TextButton(onClick = { onDialog(GroupDialog.ResetAll) }) {
+                TextButton(modifier = Modifier.searchableSetting(SettingsSection.REA_GROUPS, L.settings.reaGroups.resetAllGroupsToTheDefaults, keywords = "restore default groups"),
+                    onClick = { onDialog(GroupDialog.ResetAll) }) {
                     Text(L.settings.reaGroups.resetAllGroupsToTheDefaults, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -321,9 +332,10 @@ private fun ToolRow(name: String, checked: Boolean, tool: ReaManager.Tool?, also
         shape = RoundedCornerShape(10.dp),
         color = if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.07f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.03f),
         modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle)
+            .semantics { role = Role.Checkbox; toggleableState = ToggleableState(checked) }
     ) {
         Row(Modifier.padding(end = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.Top) {
-            Checkbox(checked = checked, onCheckedChange = { onToggle() })
+            Checkbox(checked = checked, onCheckedChange = { onToggle() }, modifier = Modifier.mergedIntoRow())
             Column(Modifier.weight(1f).padding(top = 10.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(name, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
                 if (tool == null) {

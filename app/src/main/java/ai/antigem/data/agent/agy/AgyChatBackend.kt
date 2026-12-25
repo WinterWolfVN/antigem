@@ -16,14 +16,18 @@ import ai.antigem.domain.model.ChatAttachment
 import ai.antigem.domain.model.Conversation
 import ai.antigem.domain.model.MessageRole
 import ai.antigem.domain.model.ModelQuota
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -31,6 +35,7 @@ import kotlinx.serialization.encodeToString
 import android.util.Log
 import org.json.JSONObject
 import java.util.UUID
+import ai.antigem.data.agent.queue.QueueDelivery
 import ai.antigem.data.agent.AgentChatBackend
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.data.agent.ChatSessionStore
@@ -48,7 +53,9 @@ class AgyChatBackend(
     private val authPrefs: AuthPreferences,
     private val store: ChatSessionStore,
     private val isNetworkConnectedProvider: () -> Boolean,
-    private val onHubOnline: () -> Unit
+    private val onHubOnline: () -> Unit,
+    /** Long outputs of finished tool steps show as previews, read whole when their card is opened (the chat screen's chats only). */
+    toolPreviews: Boolean = false
 ) : AgentChatBackend {
 
     override val kind = AgentKind.AGY
@@ -75,7 +82,7 @@ class AgyChatBackend(
     val systemConnectionState: StateFlow<ai.antigem.data.remote.SystemConnectionState> = agyBridgeService.systemConnectionState
     val hubStatus: StateFlow<ai.antigem.data.remote.AgyHubStatus> = agyBridgeService.hubStatus
     val agyHubClient = ai.antigem.data.remote.AgyHubClient()
-    val trajectoryEngine = ai.antigem.domain.chat.TrajectoryEngine()
+    val trajectoryEngine = ai.antigem.domain.chat.TrajectoryEngine(toolPreviews)
     val speechManager = ai.antigem.data.audio.AgyAudioTranscriptionManager(agyHubClient) {
         AuthPreferences.currentHubUrl
     }
@@ -109,6 +116,9 @@ class AgyChatBackend(
             _availableModels.value.firstOrNull { it.id == id || it.key == id }?.displayName?.takeIf { it.isNotBlank() } ?: id
         }
     }
+
+    // an opened card whose step came without its detail reads that one step (asked through the chat's ViewModel)
+    override fun requestToolDetail(toolCall: ai.antigem.domain.model.ToolCall) = loadFullStep(toolCall)
 
     private val _enabledModelIds = MutableStateFlow<Set<String>?>(null)
     val enabledModelIds: StateFlow<Set<String>?> = _enabledModelIds.asStateFlow()
@@ -196,6 +206,152 @@ class AgyChatBackend(
     val bridgeStatusMessage: StateFlow<String?> = _bridgeStatusMessage.asStateFlow()
 
     private val knownDaemonCascadeIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** The hub's context window reading for a chat (`/context`, the context chip). */
+    data class ContextUsage(val conversationId: String, val usage: exa.language_server_pb.ContextWindowUsage)
+    private val _contextUsage = MutableStateFlow<ContextUsage?>(null)
+    /** The open chat's latest context window reading; null until the hub sent one for it. */
+    val contextUsage: StateFlow<ContextUsage?> = combine(_contextUsage, _currentConversation) { u, conv ->
+        u?.takeIf { it.conversationId == conv?.id }
+    }.stateIn(backendScope, SharingStarted.Eagerly, null)
+
+    // the chat a sent `/compact` runs in, until its checkpoint arrives or the run ends. Only a compaction the user
+    // asked for is shown: the hub's context check runs before every reply too, so it can't tell one apart by itself.
+    private data class Compacting(val conversationId: String, var sawRunning: Boolean = false)
+    private val _compacting = MutableStateFlow<Compacting?>(null)
+    /** The open chat is compacting (a `/compact` the user sent is running). */
+    val isCompacting: StateFlow<Boolean> = combine(_compacting, _currentConversation) { c, conv ->
+        c != null && c.conversationId == conv?.id
+    }.stateIn(backendScope, SharingStarted.Eagerly, false)
+
+    init {
+        // the "/" menu is read for the chat on screen: the hub's own list for a chat it has, else for the model
+        ai.antigem.data.remote.SlashCommandsCache.requestProvider = {
+            val conv = _currentConversation.value?.takeIf { it.agent == AgentKind.AGY }
+            val known = conv != null && (knownDaemonCascadeIds.contains(conv.id) || _conversations.value.any { it.id == conv.id })
+            ai.antigem.data.remote.SlashCommandsCache.Request(
+                cascadeId = if (known) conv!!.id else "",
+                workspaceUri = conv?.workspaceUri.orEmpty(),
+                modelEnum = ai.antigem.data.remote.AgyHubClient.resolveModelEnum(_selectedModelId.value)
+            )
+        }
+    }
+
+    /**
+     * The live stream's frames and the details read later (checkpoints, an opened card's full step) change the engine
+     * one at a time, off the main thread ([engineLock]). Each message list made from it gets the next [messagesVersion];
+     * the main thread shows a list only when it is newer than the one shown, so a frame made just before a detail
+     * arrived never puts the older list back.
+     */
+    private val engineLock = kotlinx.coroutines.sync.Mutex()
+    private val messagesVersion = java.util.concurrent.atomic.AtomicLong()
+    private var shownMessagesVersion = 0L
+
+    /** Shows [msgs] unless a newer list is already shown (from any thread). */
+    private fun showEngineMessages(msgs: List<ChatMessage>, version: Long) {
+        synchronized(engineLock) {
+            if (version <= shownMessagesVersion) return
+            shownMessagesVersion = version
+            _messages.value = msgs
+        }
+    }
+
+    /**
+     * A change the user made (a sent prompt, an approval, an answer, a stop) applied to the engine and shown. The
+     * stream's frames change the engine on another thread under [engineLock], and the two must never touch it at the
+     * same time. The main thread never waits for a frame: when none holds the lock (nearly always) the change is made
+     * and shown at once, as before; when one does, it is made right after that frame, off the main thread. Completes
+     * with the list shown.
+     */
+    private fun updateEngineNow(
+        conversationId: String,
+        prewarm: Boolean = false,
+        change: () -> Unit
+    ): kotlinx.coroutines.Deferred<List<ChatMessage>> {
+        if (engineLock.tryLock()) {
+            val made = try {
+                change()
+                trajectoryEngine.toChatMessages(conversationId) to messagesVersion.incrementAndGet()
+            } finally {
+                engineLock.unlock()
+            }
+            showEngineMessages(made.first, made.second)
+            if (prewarm) ai.antigem.ui.chat.ChatFeedCache.prewarm(made.first)
+            return kotlinx.coroutines.CompletableDeferred(made.first)
+        }
+        return backendScope.async(Dispatchers.Default) {
+            val made = engineLock.withLock {
+                change()
+                trajectoryEngine.toChatMessages(conversationId) to messagesVersion.incrementAndGet()
+            }
+            if (prewarm) ai.antigem.ui.chat.ChatFeedCache.prewarm(made.first)
+            showEngineMessages(made.first, made.second)
+            made.first
+        }
+    }
+
+    /**
+     * Resets the engine for chat [id] at once (a chat started, switched to or deleted: what follows needs it done).
+     * Under [engineLock] when no frame holds it (nearly always). When the previous chat's last frame does, it is reset
+     * at once anyway, as before, and the new chat's stream resets it again under the lock before its first frame.
+     */
+    private fun resetEngineNow(id: String) {
+        val locked = engineLock.tryLock()
+        try {
+            trajectoryEngine.reset(id, force = true)
+        } finally {
+            if (locked) engineLock.unlock()
+        }
+    }
+
+    /** Applies a detail to the engine (under the lock, off the main thread) and shows the result. */
+    private suspend fun applyToEngine(conversationId: String, apply: () -> Boolean) {
+        val made = engineLock.withLock {
+            if (activeStreamConversationId != conversationId || trajectoryEngine.conversationId != conversationId) return@withLock null
+            if (!apply()) return@withLock null
+            trajectoryEngine.toChatMessages(conversationId) to messagesVersion.incrementAndGet()
+        } ?: return
+        withContext(Dispatchers.Main) {
+            if (activeStreamConversationId == conversationId) showEngineMessages(made.first, made.second)
+        }
+    }
+
+    /** Reads the checkpoints' summaries and counts (the live stream leaves them out) and shows them in their rows. */
+    private fun loadCheckpointDetails(conversationId: String, stepIndices: List<Int>) {
+        backendScope.launch(Dispatchers.IO) {
+            for (index in stepIndices) {
+                val checkpoint = ai.antigem.data.remote.services.AgyConversationService.instance.getCheckpoint(conversationId, index) ?: continue
+                applyToEngine(conversationId) { trajectoryEngine.applyCheckpointDetails(index, checkpoint); true }
+            }
+        }
+    }
+
+    /**
+     * A card the user opened whose step the live stream sent without its detail (an edit's diff, a read file's text, a
+     * picture): reads that one step in full, once, and shows it in the card. Cards never opened cost nothing.
+     */
+    private fun loadFullStep(toolCall: ai.antigem.domain.model.ToolCall) {
+        val conversationId = activeStreamConversationId ?: return
+        val index = toolCall.stepIndex ?: toolCall.id.toIntOrNull() ?: return
+        if (trajectoryEngine.conversationId != conversationId || !trajectoryEngine.askFullStep(index)) return
+        backendScope.launch(Dispatchers.IO) {
+            val candidates = ai.antigem.data.remote.services.AgyConversationService.instance.getFullStepCandidates(conversationId, index)
+            // not read (offline): opening the card again tries again. Read but not this step: not asked again.
+            if (candidates.isEmpty()) {
+                trajectoryEngine.forgetFullStepAsk(index)
+                return@launch
+            }
+            applyToEngine(conversationId) { trajectoryEngine.applyFullStep(index, candidates) }
+        }
+    }
+
+    /** A compaction finished in [conversationId]: the app's context and memory text went with the old history. */
+    private fun onCompacted(conversationId: String) {
+        if (_compacting.value?.conversationId == conversationId) _compacting.value = null
+        ai.antigem.data.context.GlobalContext.forget(conversationId)
+        ai.antigem.data.memory.AgentMemory.forget(conversationId)
+    }
+
     @Volatile
     private var isPromptInFlight = false
     @Volatile
@@ -246,7 +402,90 @@ class AgyChatBackend(
         _agyLoginIssue.value = null
     }
 
+    @Volatile
+    private var lastShownVerificationKey: String? = null
+
+    private fun maybeShowLiveVerificationDialog(
+        conversationId: String,
+        update: exa.language_server_pb.AgentStateUpdate,
+        historyChunk: Boolean,
+        isLiveActive: Boolean
+    ) {
+        val allowShow = if (historyChunk) _optimisticSend.value?.conversationId == conversationId else isLiveActive
+        if (!allowShow && !historyChunk) return
+        val err = findLatestValidationError(update) ?: return
+        val key = err.error_id.ifBlank { "$conversationId:${err.full_error.hashCode()}" }
+        if (!allowShow) {
+            lastShownVerificationKey = key
+            return
+        }
+        if (key == lastShownVerificationKey) return
+        val issue = parseValidationRequiredIssue(err.full_error) ?: return
+        lastShownVerificationKey = key
+        _agyLoginIssue.value = issue
+    }
+
+    private fun findLatestValidationError(update: exa.language_server_pb.AgentStateUpdate): exa.language_server_pb.CortexErrorDetails? {
+        val traj = update.main_trajectory_update ?: return null
+        val lastErr = traj.last_step_error
+        if (lastErr != null && lastErr.full_error.contains("VALIDATION_REQUIRED")) return lastErr
+        val steps = traj.steps_update?.steps ?: return null
+        for (i in steps.lastIndex downTo 0) {
+            val st = steps[i]
+            val err = st.error_message?.error ?: st.error ?: continue
+            if (err.full_error.isEmpty()) continue
+            return if (err.full_error.contains("VALIDATION_REQUIRED")) err else null
+        }
+        return null
+    }
+
+    private fun parseValidationRequiredIssue(fullError: String): AgyLoginIssue? {
+        val valIdx = fullError.indexOf("VALIDATION_REQUIRED")
+        if (valIdx < 0) return null
+        val errKeyIdx = fullError.lastIndexOf("\"error\"", valIdx)
+        if (errKeyIdx < 0) return null
+        val jsonStart = fullError.lastIndexOf('{', errKeyIdx)
+        if (jsonStart < 0) return null
+        return try {
+            val root = org.json.JSONTokener(fullError.substring(jsonStart)).nextValue() as? org.json.JSONObject ?: return null
+            val errorObj = root.optJSONObject("error") ?: return null
+            val details = errorObj.optJSONArray("details") ?: return null
+            var validationUrl: String? = null
+            var validationMsg: String? = null
+            var helpUrl: String? = null
+            for (i in 0 until details.length()) {
+                val item = details.optJSONObject(i) ?: continue
+                if (item.optString("reason") == "VALIDATION_REQUIRED") {
+                    val meta = item.optJSONObject("metadata")
+                    validationUrl = meta?.optString("validation_url")?.takeIf { it.startsWith("https://") }
+                    validationMsg = meta?.optString("validation_error_message")?.takeIf { it.isNotBlank() }
+                    if (validationUrl != null) break
+                }
+                if (helpUrl == null) {
+                    val links = item.optJSONArray("links") ?: continue
+                    for (j in 0 until links.length()) {
+                        val url = links.optJSONObject(j)?.optString("url") ?: continue
+                        if (url.startsWith("https://accounts.google.com/")) {
+                            helpUrl = url
+                            break
+                        }
+                    }
+                }
+            }
+            val url = validationUrl ?: helpUrl ?: return null
+            val msg = validationMsg
+                ?: errorObj.optString("message").takeIf { it.isNotBlank() }
+                ?: L.agent.agyChatBackend.yourAccountNeedsVerificationBeforeYou
+            AgyLoginIssue(message = msg, verificationUrl = url)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private var loginJob: Job? = null
     private var loginPollJob: Job? = null
+    private var authCheckJob: Job? = null
+    private var refreshQuotasJob: Job? = null
     private var lastAuthCheckTimeMs = 0L
 
     fun onDrawerOpened() {
@@ -263,17 +502,32 @@ class AgyChatBackend(
         }
     }
 
-    fun cancelAgyLogin() {
+    private fun stopLoginAttempt() {
+        loginJob?.cancel()
+        loginJob = null
         loginPollJob?.cancel()
         loginPollJob = null
-        _isAuthBusy.value = false
         _pendingLoginUrl.value = null
+    }
+
+    fun cancelAgyLogin() {
+        stopLoginAttempt()
+        _isAuthBusy.value = false
         checkAgyAuthStatus(userInitiated = false)
     }
 
     /** [accountChanged]: the agy login was swapped; quotas and models are reloaded for the new account. */
-    fun checkAgyAuthStatus(userInitiated: Boolean = false, accountChanged: Boolean = false) {
-        backendScope.launch {
+    fun checkAgyAuthStatus(
+        userInitiated: Boolean = false,
+        accountChanged: Boolean = false,
+        forceQuotaRefresh: Boolean = false
+    ) {
+        if (accountChanged) {
+            quotaAfterRunJob?.cancel()
+            refreshQuotasJob?.cancel()
+        }
+        authCheckJob?.cancel()
+        authCheckJob = backendScope.launch {
             val emailBefore = _agyAuthInfo.value.email.takeIf { _agyAuthInfo.value.isLoggedIn }
             // "Checking sign-in…" only while the sign-in state is unknown (or the user asked). A background re-check of
             // a confirmed sign-in stays silent: the status only changes if the answer differs (signed out).
@@ -311,6 +565,8 @@ class AgyChatBackend(
 
             if (res.isSuccess) {
                 val info = res.getOrThrow()
+                val emailSwitched = info.isLoggedIn && info.email.isNotBlank() &&
+                    !info.email.equals(emailBefore, ignoreCase = true)
                 _agyAuthInfo.value = info
                 agyBridgeService.updateAuthState(isAuth = info.isLoggedIn, isChecking = false)
                 if (info.isLoggedIn) {
@@ -318,14 +574,22 @@ class AgyChatBackend(
                     _isAuthBusy.value = false
                     _pendingLoginUrl.value = null
                     loginPollJob?.cancel()
+                    if (emailSwitched || (accountChanged && emailBefore == null)) {
+                        quotaAfterRunJob?.cancel()
+                        resetQuotaState()
+                    }
                     if (userInitiated) {
                         _authFeedbackMessage.tryEmit("Signed in as ${info.displayName.ifBlank { info.email }}")
-                    } else if (accountChanged && info.email.isNotBlank() && !info.email.equals(emailBefore, ignoreCase = true)) {
+                    } else if (accountChanged && emailSwitched) {
                         _authFeedbackMessage.tryEmit("Antigravity now uses ${info.email}")
                     }
-                    refreshQuotas(force = accountChanged)
-                } else if (userInitiated) {
-                    _authFeedbackMessage.tryEmit("Not signed in.")
+                    refreshQuotas(force = accountChanged || emailSwitched || forceQuotaRefresh)
+                } else {
+                    quotaAfterRunJob?.cancel()
+                    resetQuotaState()
+                    if (userInitiated) {
+                        _authFeedbackMessage.tryEmit("Not signed in.")
+                    }
                 }
             } else {
                 _agyAuthInfo.value = _agyAuthInfo.value.copy(
@@ -384,11 +648,12 @@ class AgyChatBackend(
             _authFeedbackMessage.tryEmit("Cannot sign in: no internet connection.")
             return
         }
+        stopLoginAttempt()
+        authCheckJob?.cancel()
         _isAuthBusy.value = true
         agyBridgeService.updateAuthChecking(true)
-        loginPollJob?.cancel()
 
-        backendScope.launch {
+        loginJob = backendScope.launch {
             val hubUrl = AuthPreferences.currentHubUrl
 
             // Pre-check: if user is already authenticated, finish immediately!
@@ -406,46 +671,39 @@ class AgyChatBackend(
 
             _authFeedbackMessage.tryEmit("Initiating sign-in with Antigravity...")
 
-            // 1. Poll for successful auth completion concurrently every 800ms
             startLoginPoll(hubUrl)
 
-            // 2. Kick off login RPC on daemon (Login RPC opens browser / triggers auth flow)
-            launch {
-                try {
-                    val authResult = agyHubClient.login(hubUrl).getOrNull()
-                    if (authResult != null && !authResult.has_valid_auth) {
-                        val verificationUrl = authResult.ineligible?.verification_url?.takeIf { it.isNotBlank() }
-                            ?: authResult.verification_required?.verification_url?.takeIf { it.isNotBlank() }
-                        // Google sign-in worked but agy refused the account (e.g. "not eligible: must be 18 or
-                        // older", often with no link): say why instead of polling on until "not signed in".
-                        val reason = listOfNotNull(
-                            authResult.ui_message,
-                            authResult.ineligible?.reason,
-                            authResult.general_error?.reason,
-                            authResult.tos_violation?.message
-                        ).firstOrNull { it.isNotBlank() }
-                        if (verificationUrl != null || reason != null) {
-                            loginPollJob?.cancel()
-                            _isAuthBusy.value = false
-                            _pendingLoginUrl.value = null
-                            agyBridgeService.updateAuthChecking(false)
-                            _agyLoginIssue.value = AgyLoginIssue(
-                                message = reason ?: L.agent.agyChatBackend.yourAccountNeedsVerificationBeforeYou,
-                                verificationUrl = verificationUrl
-                            )
-                        }
+            try {
+                // Login supplies the browser URL through the bridge and waits for sign-in to finish.
+                val authResult = agyHubClient.login(hubUrl).getOrNull()
+                currentCoroutineContext().ensureActive()
+                if (authResult != null && !authResult.has_valid_auth) {
+                    val verificationUrl = authResult.ineligible?.verification_url?.takeIf { it.isNotBlank() }
+                        ?: authResult.verification_required?.verification_url?.takeIf { it.isNotBlank() }
+                    val reason = authResult.ui_message.takeIf { it.isNotBlank() }
+                    if (verificationUrl != null || reason != null) {
+                        loginPollJob?.cancel()
+                        _isAuthBusy.value = false
+                        _pendingLoginUrl.value = null
+                        agyBridgeService.updateAuthChecking(false)
+                        _agyLoginIssue.value = AgyLoginIssue(
+                            message = reason ?: L.agent.agyChatBackend.yourAccountNeedsVerificationBeforeYou,
+                            verificationUrl = verificationUrl
+                        )
                     }
-                } catch (e: Exception) {
-                    android.util.Log.d("ChatViewModel", "Hub login RPC finished/interrupted: ${e.message}")
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.d("ChatViewModel", "Hub login RPC finished/interrupted: ${e.message}")
             }
         }
     }
 
     fun logoutFromAgyHub() {
         if (_isAuthBusy.value) return
+        stopLoginAttempt()
         _isAuthBusy.value = true
-        loginPollJob?.cancel()
 
         backendScope.launch {
             val hubUrl = AuthPreferences.currentHubUrl
@@ -513,6 +771,7 @@ class AgyChatBackend(
     // (the hub web UI does the same), so the Send button turns into Stop at once.
     private data class OptimisticSend(val conversationId: String, val tag: String)
     private val _optimisticSend = MutableStateFlow<OptimisticSend?>(null)
+    internal fun hasPendingSend(id: String) = _optimisticSend.value?.conversationId == id
     private var optimisticTimeoutJob: Job? = null
 
     val isCurrentChatActivelyRunning: StateFlow<Boolean> = combine(
@@ -639,7 +898,7 @@ class AgyChatBackend(
         }
 
         backendScope.launch {
-            agyBridgeService.loginUrlEvents.collect { url ->
+            agyBridgeService.loginUrlEvents.distinctUntilChanged().collect { url ->
                 if (url.isNotBlank()) {
                     _pendingLoginUrl.value = url
                     // a sign-in has started (even one the server started): show "Signing in…" until it finishes
@@ -655,6 +914,16 @@ class AgyChatBackend(
                 delay(300)
                 checkAgyAuthStatus(userInitiated = false, accountChanged = true)
             }
+        }
+        // Another agy account signed in (by any path): cloud projects and cloud chats are the account's, so the previous
+        // account's are dropped and, while cloud agents are on, loaded again for the new one. Off: nothing to reload.
+        backendScope.launch {
+            _agyAuthInfo.map { info -> info.email.trim().takeIf { info.isLoggedIn && it.isNotBlank() } }
+                .filterNotNull()
+                .distinctUntilChanged { a, b -> a.equals(b, ignoreCase = true) }
+                .collect { email ->
+                    if (AgyCloud.onSignedIn(email) && AgyCloud.enabled.value) reloadCloudForNewAccount()
+                }
         }
         ai.antigem.data.remote.AgyAccounts.replyRunning = {
             _activeInstances.value.isNotEmpty() || _conversations.value.any { it.isRunning }
@@ -752,11 +1021,49 @@ class AgyChatBackend(
     private var cloudSyncJob: Job? = null
     private val summariesLock = Any()
 
+    /** Cloud chat id → the newest updatedAt it was given (kept across a stream's reconnects). Under [summariesLock]. */
+    private val cloudUpdatedAt = HashMap<String, Long>()
+
+    /**
+     * [c] with the newest time seen for it, for a cloud chat: both chat lists (the hub's own and the cloud one) carry
+     * cloud chats, sometimes with an older time (the hub re-sends remembered summaries, reconnects resend all), so
+     * taking each frame's time as it came moved the chat up and down the list. Other chats are returned as they are.
+     * Call under [summariesLock].
+     */
+    private fun steadyCloudTime(c: Conversation): Conversation {
+        if (!c.isCloud) return c
+        val seen = cloudUpdatedAt[c.id] ?: 0L
+        // (no time at all yet: now, once, then it stays)
+        val time = maxOf(seen, c.updatedAt).takeIf { it > 0L } ?: System.currentTimeMillis()
+        if (time != seen) cloudUpdatedAt[c.id] = time
+        return if (time == c.updatedAt) c else c.copy(updatedAt = time)
+    }
+
     /**
      * Keeps the Antigravity cloud chats (Remote Agents) in the chat list, next to the hub's own. Quietly does nothing
      * for an account or hub without cloud agents.
      */
     @Volatile private var cloudSyncHealthy = false
+
+    /**
+     * After an agy account switch, with cloud agents on: the previous account's cloud chats leave the list (the open one
+     * stays until left), an unsent chat set to start in a cloud project starts on the hub's machine instead (that
+     * project was the other account's), and the cloud chat list and projects are asked for again. Restarting the list
+     * also brings it back when the previous account had no cloud agents (its stream had stopped asking).
+     */
+    private fun reloadCloudForNewAccount() {
+        val activeId = _currentConversation.value?.id
+        synchronized(summariesLock) {
+            cloudUpdatedAt.clear()
+            val all = _conversations.value
+            if (all.any { it.isCloud && it.id != activeId }) {
+                _conversations.value = all.filter { !it.isCloud || it.id == activeId }
+            }
+        }
+        setNewChatCloudProject(null)
+        syncCloudConversations(force = true)
+        backendScope.launch { AgyCloud.refreshProjects() }
+    }
 
     private fun syncCloudConversations(force: Boolean) {
         // the cloud project list loaded (the hub is ready for cloud calls): restart a cloud list that never got going
@@ -798,7 +1105,7 @@ class AgyChatBackend(
                                 }
                             }
                             for (c in update.updated) {
-                                map[c.id] = c
+                                map[c.id] = steadyCloudTime(c)
                                 knownDaemonCascadeIds.add(c.id)
                             }
                             _conversations.value = map.values.sortedByDescending { it.updatedAt }
@@ -866,7 +1173,7 @@ class AgyChatBackend(
                             for (conv in update.updated) {
                                 // a cloud chat the hub lists itself, while cloud agents are off in Settings
                                 if (conv.isCloud && !AgyCloud.enabled.value && conv.id != activeId) continue
-                                currentMap[conv.id] = conv
+                                currentMap[conv.id] = steadyCloudTime(conv)
                                 knownDaemonCascadeIds.add(conv.id)
                             }
 
@@ -994,10 +1301,7 @@ class AgyChatBackend(
             if (conv != null && isExistingConv && (!isStreamActive || _isServerOnline.value != true)) {
                 startPersistentStream(conv.id)
             }
-            refreshQuotas()
-            if (!_agyAuthInfo.value.isLoggedIn || _agyAuthInfo.value.status == ai.antigem.data.remote.AgyHubClient.AgyAuthStatus.CHECKING) {
-                checkAgyAuthStatus(userInitiated = false)
-            }
+            checkAgyAuthStatus(userInitiated = false, forceQuotaRefresh = true)
             ai.antigem.data.daemon.IdeDaemonManager.checkHealthAndReconnect(isSilent = true)
         }
     }
@@ -1006,9 +1310,7 @@ class AgyChatBackend(
         _bridgeStatusMessage.value = null
         val conv = _currentConversation.value
         if (conv != null) {
-            val uri = if (projectPath.isNotBlank()) {
-                if (projectPath.startsWith("file://")) projectPath else "file://$projectPath"
-            } else ""
+            val uri = ai.antigem.data.remote.HostFileUri.of(projectPath)
             _currentConversation.value = conv.copy(workspaceUri = uri)
         }
         backendScope.launch {
@@ -1032,6 +1334,7 @@ class AgyChatBackend(
     }
 
     override fun startNewChat() {
+        attachGen++
         persistentStreamJob?.cancel()
         persistentStreamJob = null
         activeStreamConversationId = null
@@ -1056,9 +1359,7 @@ class AgyChatBackend(
             (_enabledModels.value.firstOrNull()?.id ?: "")
         }
         val defaultProjPath = ai.antigem.data.daemon.IdeDaemonManager.activeProject.value?.path ?: ""
-        val defaultWorkspaceUri = if (defaultProjPath.isNotBlank()) {
-            if (defaultProjPath.startsWith("file://")) defaultProjPath else "file://$defaultProjPath"
-        } else ""
+        val defaultWorkspaceUri = ai.antigem.data.remote.HostFileUri.of(defaultProjPath)
         // a cloud project picked in the project chooser: the chat runs in Google's cloud (Remote Agents)
         val cloudProject = AgyCloud.selectedProjectId.value?.takeIf { AgyCloud.enabled.value }
         val newConv = Conversation(
@@ -1069,8 +1370,9 @@ class AgyChatBackend(
             workspaceUri = if (cloudProject != null) "" else defaultWorkspaceUri,
             cloudProjectId = cloudProject
         )
+        store.newChatDraftId.value = newConv.id
         _currentConversation.value = newConv
-        trajectoryEngine.reset(newConv.id, force = true)
+        resetEngineNow(newConv.id)
         ai.antigem.ui.components.ToolCallExpansionCache.setChat(newConv.id)
         ai.antigem.ui.components.CodeBlockExpansionCache.setChat(newConv.id)
         _messages.value = emptyList()
@@ -1079,6 +1381,9 @@ class AgyChatBackend(
     }
 
     override fun selectConversation(id: String) {
+        attachGen++
+        // opened again: its newest steps only, as on a first open (a chat already streaming keeps what it has)
+        if (id != activeStreamConversationId) stepsWanted.remove(id)
         Log.d("CHAT_OPEN_DEBUG", "👉 [ChatViewModel.selectConversation] id=$id, activeStreamId=$activeStreamConversationId, isLoading=${_isLoadingConversation.value}, msgCount=${_messages.value.size}")
         if (id == activeStreamConversationId && !_isLoadingConversation.value && _messages.value.isNotEmpty()) {
             Log.d("CHAT_OPEN_DEBUG", "👉 [ChatViewModel.selectConversation] Skipped: already active conversation with messages")
@@ -1094,7 +1399,7 @@ class AgyChatBackend(
         isPromptInFlight = false
         hasStartedRunning = false
         hasSeenTurnActivity = false
-        trajectoryEngine.reset(id, force = true)
+        resetEngineNow(id)
         ai.antigem.ui.components.ToolCallExpansionCache.setChat(id)
         ai.antigem.ui.components.CodeBlockExpansionCache.setChat(id)
         currentTrajectoryId = ""
@@ -1164,7 +1469,7 @@ class AgyChatBackend(
         val onDaemon = knownDaemonCascadeIds.contains(id) || _conversations.value.any { it.id == id } || _messages.value.isNotEmpty()
         if (!onDaemon) {
             val modelEnum = AgyHubClient.resolveModelEnum(_selectedModelId.value)
-            val ws = conv.workspaceUri.takeIf { it.isNotBlank() }?.let { if (it.startsWith("file://")) it else "file://$it" } ?: ""
+            val ws = ai.antigem.data.remote.HostFileUri.of(conv.workspaceUri)
             agyHubClient.startCascade(cascadeId = id, modelEnum = modelEnum, workspaceUri = ws, cloudProjectId = conv.cloudProjectId)
                 .exceptionOrNull()?.let { if (!isAlreadyOnHub(it.message)) throw it }
             knownDaemonCascadeIds.add(id)
@@ -1215,11 +1520,44 @@ class AgyChatBackend(
             val lastFrameAtMs = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime())
             var lastRehydrateAtMs = 0L
 
-            if (trajectoryEngine.conversationId != conversationId || _messages.value.isEmpty()) {
-                trajectoryEngine.reset(conversationId)
+            engineLock.withLock {
+                if (trajectoryEngine.conversationId != conversationId || _messages.value.isEmpty()) {
+                    trajectoryEngine.reset(conversationId)
+                }
             }
 
             Log.d("CHAT_OPEN_DEBUG", "🌊 [ChatViewModel.startPersistentStream] Starting loop for $conversationId on $hubUrl")
+            ai.antigem.ui.chat.ChatPerf.mark("request", "hub stream", conversationId)
+            // a long chat opens on its newest steps: the hub sends only those (the screen asks for older ones with
+            // loadOlder as its list nears the top). The page ends past the chat list's step count, which can be behind
+            // a running chat; a short first frame supplies a corrected count for one bounded retry.
+            fun knownCount(): Int = _conversations.value.find { it.id == conversationId }?.stepCount?.takeIf { it > 0 }
+                ?: _currentConversation.value?.takeIf { it.id == conversationId }?.stepCount ?: 0
+            // A restored chat may reconnect before the sidebar subscription has published its first count.
+            if (knownCount() == 0 && !_hasReceivedInitialSync.value && !isPromptInFlight) {
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) {
+                    combine(_conversations, _hasReceivedInitialSync) { _, ready -> ready || knownCount() > 0 }.first { it }
+                }
+            }
+            val stepCount = knownCount()
+            val tail = ai.antigem.ui.chat.ChatPerf.probe("agy_tail")?.toIntOrNull() ?: (stepsWanted[conversationId] ?: OPEN_STEPS)
+            var stepsPage = if (stepCount == 0 && !isPromptInFlight && _conversations.value.any { it.id == conversationId }) {
+                exa.language_server_pb.Slice(0, tail + PAGE_END_SLACK)
+            } else if (stepCount > tail + MIN_OLDER_STEPS) {
+                exa.language_server_pb.Slice(start_index = stepCount - tail, end_index_exclusive = stepCount + PAGE_END_SLACK)
+            } else null
+            // Executor indices are independent of step indices. If the first slice is short of the
+            // newest executor, the response gives us its true count to request the tail once.
+            var executorPage = stepsPage?.let {
+                val count = executorHint?.takeIf { it.first == conversationId }?.second ?: 0
+                if (count > 64) exa.language_server_pb.Slice(count - 16, count + 16)
+                else exa.language_server_pb.Slice(0, 64)
+            }
+            var correctedSteps = false
+            loadedFrom[conversationId] = stepsPage?.start_index ?: 0
+            // debug probe P2 of docs/chat_fixes (off unless files/chat_perf_probe asks)
+            val probeNoRehydrate = ai.antigem.ui.chat.ChatPerf.probe("agy_norehydrate") == "1"
+            if (stepsPage != null || probeNoRehydrate) ai.antigem.ui.chat.ChatPerf.note("agy page $conversationId: stepCount=$stepCount page=${stepsPage?.start_index}..${stepsPage?.end_index_exclusive} disable_rehydration=$probeNoRehydrate")
 
             while (activeStreamConversationId == conversationId) {
                 var rehydrateRequested = false
@@ -1228,7 +1566,7 @@ class AgyChatBackend(
                     kotlinx.coroutines.coroutineScope {
                         val collectJob = launch {
                             try {
-                                agyHubClient.streamAgentStateUpdates(conversationId, hubUrl).collect { resp ->
+                                agyHubClient.streamAgentStateUpdates(conversationId, hubUrl, stepsPage, probeNoRehydrate, executorPage).collect { resp ->
                                     if (activeStreamConversationId != conversationId) {
                                         Log.d("CHAT_OPEN_DEBUG", "🌊 [ChatViewModel Stream] Dropping frame for inactive conversation (active=$activeStreamConversationId vs frame=$conversationId)")
                                         return@collect
@@ -1237,13 +1575,77 @@ class AgyChatBackend(
                                     lastFrameAtMs.set(android.os.SystemClock.elapsedRealtime())
 
                                     val update = resp.update
-                                    val statusStr = update?.status?.name ?: ""
-                                    val stepsCount = update?.main_trajectory_update?.steps_update?.steps?.size ?: 0
-                                    Log.d("CHAT_OPEN_DEBUG", "📥 [ChatViewModel Stream Frame] convId=$conversationId, isFirstChunk=$isFirstChunk, status=$statusStr, stepsCount=$stepsCount")
                                     val historyChunk = isFirstChunk
                                     isFirstChunk = false
-                                    val turns = if (update != null) trajectoryEngine.ingestAgentStateUpdate(update) else emptyList()
-                                    val msgs = trajectoryEngine.toChatMessages(conversationId)
+                                    if (historyChunk && stepsPage != null) {
+                                        val su = update?.main_trajectory_update?.steps_update
+                                        val total = su?.total_length ?: 0
+                                        val meta = update?.main_trajectory_update?.executor_metadatas_update
+                                        val n = meta?.total_length ?: 0
+                                        if (n > 0) executorHint = conversationId to n
+                                        val missingSteps = su == null || (total == 0 && stepCount > 0) ||
+                                            (total > 0 && (su.steps.isEmpty() || (su.indices.lastOrNull() ?: -1) < total - 1))
+                                        val missingExecutor = executorPage != null && n > 0 &&
+                                            (meta?.indices?.lastOrNull() ?: -1) < n - 1
+                                        if (missingSteps || missingExecutor) {
+                                            when {
+                                                missingSteps && executorPage != null -> executorPage = null
+                                                missingExecutor -> executorPage = if (n > 64 && executorPage?.start_index == 0)
+                                                    exa.language_server_pb.Slice(n - 16, n) else null
+                                                !correctedSteps && total > 0 -> {
+                                                    correctedSteps = true
+                                                    stepsPage = exa.language_server_pb.Slice((total - tail).coerceAtLeast(0), total + PAGE_END_SLACK)
+                                                }
+                                                total in 1..tail -> stepsPage = null
+                                                else -> error("The hub did not return the requested history page")
+                                            }
+                                            loadedFrom[conversationId] = stepsPage?.start_index ?: 0
+                                            rehydrateRequested = true
+                                            throw kotlinx.coroutines.CancellationException("page fallback")
+                                        }
+                                        loadedFrom[conversationId] = su.indices.firstOrNull() ?: 0
+                                        ignoredPage = if ((stepsPage?.start_index ?: 0) > 0 &&
+                                            su.indices.firstOrNull() == 0) conversationId else null
+                                    }
+                                    // debug timing: the frame arrives already decoded (gRPC), so this is fetch + decode
+                                    if (ai.antigem.ui.chat.ChatPerf.on) {
+                                        val su = update?.main_trajectory_update?.steps_update
+                                        val steps = "steps=${su?.steps?.size ?: 0} idx=${su?.indices?.firstOrNull()}..${su?.indices?.lastOrNull()} " +
+                                            "total=${su?.total_length} bounds=${su?.page_bounds?.start_index}..${su?.page_bounds?.end_index_exclusive}"
+                                        if (historyChunk) {
+                                            ai.antigem.ui.chat.ChatPerf.mark("response", "first frame size=${resp.adapter.encodedSize(resp)} $steps", conversationId)
+                                        } else if (su != null && su.indices.firstOrNull() == 0 && su.steps.size > 1) {
+                                            // probe P2: a later frame starting at step 0 = the hub sent the whole history again
+                                            ai.antigem.ui.chat.ChatPerf.note("full re-send $conversationId size=${resp.adapter.encodedSize(resp)} $steps")
+                                        }
+                                    }
+                                    val (msgs, msgsVersion) = engineLock.withLock {
+                                        // the chat may have been left while this frame waited: not this engine's any more
+                                        if (activeStreamConversationId != conversationId) return@withLock null
+                                        if (update != null) trajectoryEngine.ingestAgentStateUpdate(update, initialPage = historyChunk && stepsPage != null)
+                                        if (historyChunk) ai.antigem.ui.chat.ChatPerf.mark("history applied", "", conversationId)
+                                        ai.antigem.ui.chat.ChatPerf.emit { trajectoryEngine.toChatMessages(conversationId) } to messagesVersion.incrementAndGet()
+                                    } ?: return@collect
+                                    trajectoryEngine.contextUsage?.let { u ->
+                                        if (_contextUsage.value?.let { it.conversationId == conversationId && it.usage == u } != true) {
+                                            _contextUsage.value = ContextUsage(conversationId, u)
+                                        }
+                                    }
+                                    // a compaction finished in this running chat
+                                    if (trajectoryEngine.takeLiveCheckpoints() > 0) onCompacted(conversationId)
+                                    trajectoryEngine.takeCheckpointsToLoad().takeIf { it.isNotEmpty() }?.let { loadCheckpointDetails(conversationId, it) }
+                                    // a sent /compact that ended without one (stopped, failed): not compacting any more
+                                    _compacting.value?.takeIf { it.conversationId == conversationId }?.let { c ->
+                                        if (trajectoryEngine.isRunning) c.sawRunning = true
+                                        // (or idle with the sent message already there: it ran while this chat was not open)
+                                        else if (c.sawRunning || (trajectoryEngine.fullyIdle && _optimisticSend.value?.conversationId != conversationId)) _compacting.value = null
+                                    }
+                                    if (update != null) {
+                                        val isLiveActive = _isStreaming.value || isPromptInFlight ||
+                                            _optimisticSend.value?.conversationId == conversationId ||
+                                            _streamRun.value?.let { it.conversationId == conversationId && it.loopRunning } == true
+                                        maybeShowLiveVerificationDialog(conversationId, update, historyChunk, isLiveActive)
+                                    }
 
 
                                     withContext(Dispatchers.Main) {
@@ -1256,7 +1658,15 @@ class AgyChatBackend(
                                         val isRunning = trajectoryEngine.isRunning
                                         val isWaiting = trajectoryEngine.isWaitingInteraction
                                         _isStreaming.value = isRunning && !isWaiting
+                                        val previous = _streamRun.value
                                         _streamRun.value = StreamRunState(conversationId, isRunning, trajectoryEngine.fullyIdle)
+                                        if (!isRunning && !isWaiting && trajectoryEngine.fullyIdle &&
+                                            (previous?.let { it.conversationId == conversationId && (!it.fullyIdle || it.loopRunning) } == true ||
+                                                _optimisticSend.value?.let { it.conversationId == conversationId && trajectoryEngine.hasSeenClientTag(it.tag) } == true)
+                                        ) {
+                                            val failed = msgs.lastOrNull()?.content?.contains("<!-- error:") == true
+                                            store.onTurnEnded(kind, conversationId, failed, false)
+                                        }
                                         _optimisticSend.value?.let { o ->
                                             // the sent message started (loop running) or already finished (its step is there)
                                             if (o.conversationId == conversationId && (isRunning || trajectoryEngine.hasSeenClientTag(o.tag))) {
@@ -1265,23 +1675,13 @@ class AgyChatBackend(
                                         }
                                         refreshQueuedMessages(conversationId)
 
-                                        Log.d("CHAT_OPEN_DEBUG", "✨ [ChatViewModel State Update] convId=$conversationId, turnsCount=${turns.size}, msgsCount=${msgs.size}, isRunning=$isRunning, isWaiting=$isWaiting")
-
-                                        _messages.value = msgs
+                                        showEngineMessages(msgs, msgsVersion)
                                         if (historyChunk) adoptChatModelFromHistory(conversationId, msgs)
-                                        if (msgs.isNotEmpty()) {
-                                            ai.antigem.ui.chat.ChatFeedCache.prewarm(msgs)
-
-                                            msgs.flatMap { it.toolCalls }.filter {
-                                                it.toolType == ai.antigem.domain.model.ToolType.GENERATE_IMAGE && it.output.isNotBlank()
-                                            }.forEach { tc ->
-                                                ai.antigem.data.remote.HubMediaResolver.resolveMediaUri(application, tc.output, agyHubClient, hubUrl)
-                                            }
-                                            msgs.flatMap { it.attachments }.filter { it.isImage && it.path.isNotBlank() }.forEach { att ->
-                                                val rawUri = if (att.path.startsWith("file://") || att.path.startsWith("http")) att.path else "file://${att.path}"
-                                                ai.antigem.data.remote.HubMediaResolver.resolveMediaUri(application, rawUri, agyHubClient, hubUrl)
-                                            }
-                                        }
+                                    }
+                                    if (msgs.isNotEmpty() && activeStreamConversationId == conversationId) {
+                                        // (the chat screen prewarms the newest replies itself, in the app's theme: not again
+                                        // here on every frame)
+                                        prefetchChatImages(conversationId, msgs, hubUrl)
                                     }
                                 }
                             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1321,6 +1721,18 @@ class AgyChatBackend(
                     }
 
                     if (rehydrateRequested && activeStreamConversationId == conversationId) {
+                        isFirstChunk = true
+                        continue
+                    }
+                    // An older hub may reject metadata bounds or close before its first frame.
+                    if (isFirstChunk && executorPage != null && activeStreamConversationId == conversationId) {
+                        executorPage = null
+                        continue
+                    }
+                    val failure = streamFailure
+                    if ((failure?.cause as? com.squareup.wire.GrpcException)?.grpcMessage ==
+                        ai.antigem.data.remote.core.hubws.STREAM_OVERFLOW) {
+                        delay(500)
                         isFirstChunk = true
                         continue
                     }
@@ -1535,6 +1947,63 @@ class AgyChatBackend(
     }
 
     /** The model each chat was last given (the picker shows it when the chat is opened). */
+    /**
+     * Fetches the newest images of the open chat ([PREFETCH_IMAGES] at most: generated images and attached pictures)
+     * into the app's image cache ahead of time, so they show at once when the list reaches them. Each image is fetched
+     * once per chat visit, in the background (never holding up the stream); one that failed is tried again after a
+     * minute at the earliest. Older images are fetched when the list shows them (the cards resolve their own image).
+     */
+    private fun prefetchChatImages(conversationId: String, msgs: List<ChatMessage>, hubUrl: String) {
+        val sources = ArrayList<String>()
+        // the newest messages only (this runs on every frame of the stream): older pictures load when scrolled to
+        for (i in msgs.indices.reversed().take(PREFETCH_SCAN_MESSAGES)) {
+            val m = msgs[i]
+            for (tc in m.toolCalls) {
+                val out = tc.output
+                if (tc.toolType == ai.antigem.domain.model.ToolType.GENERATE_IMAGE && out.isNotBlank() &&
+                    !out.startsWith("data:") && !out.startsWith("http")) sources.add(out)
+            }
+            for (att in m.attachments) {
+                if (!att.isImage || att.path.isBlank() || !att.localUri.isNullOrBlank()) continue
+                sources.add(if (att.path.startsWith("file://") || att.path.startsWith("http")) att.path else "file://${att.path}")
+            }
+            if (sources.size >= PREFETCH_IMAGES) break
+        }
+        if (sources.isEmpty()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val todo = synchronized(prefetchLock) {
+            if (prefetchConversationId != conversationId) {
+                prefetchConversationId = conversationId
+                prefetchedImages.clear()
+                prefetchFailedAt.clear()
+            }
+            sources.take(PREFETCH_IMAGES).distinct().filter { src ->
+                val failedAt = prefetchFailedAt[src]
+                (failedAt == null || now - failedAt > PREFETCH_RETRY_MS) && prefetchedImages.add(src)
+            }
+        }
+        if (todo.isEmpty()) return
+        backendScope.launch(Dispatchers.IO) {
+            for (src in todo) {
+                if (activeStreamConversationId != conversationId) return@launch
+                ai.antigem.data.remote.HubMediaResolver.resolveMediaUri(application, src, agyHubClient, hubUrl)
+                if (!ai.antigem.data.remote.HubMediaResolver.isLocalOrCached(application, src)) {
+                    synchronized(prefetchLock) {
+                        if (prefetchConversationId == conversationId) {
+                            prefetchedImages.remove(src)
+                            prefetchFailedAt[src] = android.os.SystemClock.elapsedRealtime()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private val prefetchLock = Any()
+    private var prefetchConversationId: String? = null
+    private val prefetchedImages = HashSet<String>()
+    private val prefetchFailedAt = HashMap<String, Long>()
+
     private val chatModels = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun rememberChatModel(chatId: String, modelId: String) {
@@ -1577,8 +2046,8 @@ class AgyChatBackend(
     }
 
 
-    override fun sendMessage(content: String) {
-        if (content.isBlank() && _attachments.value.isEmpty()) return
+    override fun sendMessage(content: String, delivery: QueueDelivery?) {
+        if (content.isBlank() && (delivery?.message?.attachments ?: _attachments.value).isEmpty()) return
 
         val state = systemConnectionState.value
         if (!state.canSend) {
@@ -1595,20 +2064,16 @@ class AgyChatBackend(
             return
         }
 
-        val currentAtts = _attachments.value
+        val currentAtts = delivery?.message?.attachments ?: _attachments.value
         val finalPrompt = content.trim().ifBlank {
             if (currentAtts.any { it.isAudio }) "Voice note" else if (currentAtts.any { it.isImage }) "Image" else "Attachment"
         }
-        _attachments.value = emptyList()
+        if (delivery == null) _attachments.value = emptyList()
+        // an edited message's attachments, maybe still being copied (see revertAndEditLastUserMessage)
+        val keptEdit = if (delivery == null) keptEditAttachments else null
+        if (delivery == null) keptEditAttachments = null
 
         val conv = _currentConversation.value ?: return
-        val userMsg = ChatMessage(
-            conversationId = conv.id,
-            role = MessageRole.USER,
-            content = finalPrompt,
-            attachments = currentAtts
-        )
-
         var updatedConv = conv
         val isFirstUserMsg = _messages.value.none { it.role == MessageRole.USER }
         val isGenericTitle = updatedConv.title == "New Chat" || updatedConv.title == "Antigravity Chat" || updatedConv.title.isBlank()
@@ -1625,9 +2090,10 @@ class AgyChatBackend(
         // when the agent is done (it was always WHEN_IDLE before, so a message sent while the chat was "idle" with
         // background work vanished until then)
         val queued = isCurrentChatActivelyRunning.value || isCurrentChatBackgroundActive.value
+        if (queued && delivery != null) return delivery.rejected()
         val clientMessageId = UUID.randomUUID().toString()
         val clientTag = ai.antigem.data.remote.services.AgyChatService.clientMsgTag(clientMessageId)
-        val updatedList: List<ChatMessage>
+        val updatedList: kotlinx.coroutines.Deferred<List<ChatMessage>>
         if (queued) {
             val entries = localQueued.getOrPut(conv.id) { LinkedHashMap() }
             synchronized(entries) {
@@ -1641,32 +2107,56 @@ class AgyChatBackend(
                 )
             }
             refreshQueuedMessages(conv.id)
-            updatedList = _messages.value
+            updatedList = kotlinx.coroutines.CompletableDeferred(_messages.value)
         } else {
             startOptimisticSend(conv.id, clientTag)
-            trajectoryEngine.submitUserPrompt(finalPrompt, currentAtts, conv.id)
-            updatedList = trajectoryEngine.toChatMessages(conv.id)
-            _messages.value = updatedList
-            ai.antigem.ui.chat.ChatFeedCache.prewarm(updatedList)
+            fun showPrompt(): kotlinx.coroutines.Deferred<List<ChatMessage>> {
+                val display = currentAtts.map(ai.antigem.data.media.InlineMediaStore::forDisplay)
+                if (_currentConversation.value?.id != conv.id) return kotlinx.coroutines.CompletableDeferred(emptyList())
+                return updateEngineNow(conv.id, prewarm = true) {
+                    trajectoryEngine.submitUserPrompt(finalPrompt, display, conv.id)
+                }
+            }
+            // Most images have a local URI. A data-only image needs a cache file, off the UI thread.
+            updatedList = if (currentAtts.any { !it.base64.isNullOrBlank() && (it.localUri.isNullOrBlank() || it.localUri.startsWith("data:")) }) {
+                backendScope.async(Dispatchers.IO) { showPrompt().await() }
+            } else showPrompt()
         }
 
         backendScope.launch {
-            val exists = _conversations.value.any { it.id == updatedConv.id }
-            val newConversations = if (exists) {
-                _conversations.value.map { if (it.id == updatedConv.id) updatedConv else it }
-            } else {
-                listOf(updatedConv) + _conversations.value
+            // under the chat lists' lock: the hub's list can add this new chat between the check and the write
+            synchronized(summariesLock) {
+                val current = _conversations.value
+                val exists = current.any { it.id == updatedConv.id }
+                // (a cloud chat keeps this send time: an older frame from the hub doesn't move it back down)
+                val row = steadyCloudTime(updatedConv)
+                val newConversations = if (exists) {
+                    current.map { if (it.id == row.id) row else it }
+                } else {
+                    listOf(row) + current
+                }
+                _conversations.value = newConversations.sortedByDescending { it.updatedAt }
             }
-            _conversations.value = newConversations.sortedByDescending { it.updatedAt }
 
             // Prepare media payload for all attachments (images, audio, files)
             val mediaList = mutableListOf<ai.antigem.data.remote.AgyHubClient.AgyMediaItem>()
             val hubUrl = AuthPreferences.currentHubUrl
+            val kept = keptEdit?.await().orEmpty()
+            // files a cloud chat could not be sent (named to the agent in a hidden note)
+            val cloudFailed = mutableListOf<String>()
 
-            for (att in currentAtts) {
+            for (att in currentAtts.mapNotNull { if (kept.containsKey(it.id)) kept[it.id] else it }) {
                 // A file by path is already listed in the message's text. Its own path is never sent as Media.uri:
                 // the hub MOVES a file given that way, so only an image's shrunk copy goes (saved as a hub artifact)
-                if (att.reference && att.base64.isNullOrBlank()) continue
+                if (att.reference && att.base64.isNullOrBlank()) {
+                    // a cloud chat runs in Google's cloud, where that path means nothing (its text has no file list):
+                    // the file itself goes with the message
+                    if (conv.isCloud && att.path.isNotBlank()) {
+                        val item = cloudFileMedia(att)
+                        if (item != null) mediaList.add(item) else cloudFailed.add(att.name.ifBlank { att.path.substringAfterLast('/') })
+                    }
+                    continue
+                }
                 var hostPath = if (!att.reference && att.path.isNotBlank() && !att.path.startsWith("/data/") && !att.path.startsWith("content://")) att.path else ""
                 val b64 = when {
                     !att.base64.isNullOrBlank() -> att.base64
@@ -1693,7 +2183,6 @@ class AgyChatBackend(
                             mimeType = resolvedMime,
                             base64Data = b64,
                             description = att.name,
-                            thumbnailBase64 = if (att.isImage) b64 else "",
                             hubUrl = hubUrl
                         )
                         if (saveRes.isSuccess) {
@@ -1712,22 +2201,59 @@ class AgyChatBackend(
                             base64 = if (isImageOrAudio) (b64 ?: "") else "",
                             durationSeconds = att.durationSeconds,
                             description = att.name.ifBlank { if (att.isAudio) "Voice note" else if (att.isImage) "Image" else "Attachment" },
-                            uri = if (hostPath.isNotBlank()) hostPath else null,
-                            thumbnail = if (att.isImage) b64 else null
+                            uri = if (hostPath.isNotBlank()) hostPath else null
                         )
                     )
                 }
             }
 
             executeStream(
-                updatedConv, updatedList,
+                updatedConv, updatedList.await(),
                 mediaItems = mediaList,
-                promptText = finalPrompt,
+                promptText = if (cloudFailed.isEmpty()) finalPrompt else finalPrompt + "\n\n" + cloudFilesMissingNote(cloudFailed),
                 queued = queued,
+                delivery = delivery,
                 clientMessageId = clientMessageId
             )
         }
     }
+
+    /**
+     * A file attached by path ([ChatAttachment.reference]) for a cloud chat. The file is on the hub's machine (a copy
+     * in the uploads folder, or the user's own file picked in Files): the hub copies it into its temp media
+     * (SaveMediaAsArtifact with the path, the original is not touched), and a message carrying that temp media's uri
+     * goes to the cloud with the file's bytes (the hub's cloud proxy inlines it). Null, with a toast, when the hub
+     * refused it (e.g. over [AgyCloud.MAX_FILE_BYTES]).
+     */
+    private suspend fun cloudFileMedia(att: ChatAttachment): ai.antigem.data.remote.AgyHubClient.AgyMediaItem? {
+        val name = att.name.ifBlank { att.path.substringAfterLast('/') }
+        val mime = att.mimeType?.takeIf { it.isNotBlank() } ?: ai.antigem.data.files.AttachedFiles.mimeOf(name)
+        val res = agyHubClient.saveFileAsArtifact(path = att.path, mimeType = mime, description = name)
+        val uri = res.getOrNull()?.takeIf { it.isNotBlank() }
+        if (uri == null) {
+            val err = res.exceptionOrNull()?.message ?: L.agent.agyChatBackend.unknownError
+            Log.w("AgyChatBackend", "Cloud chat: could not send ${att.path}: $err")
+            ai.antigem.ui.components.AppToastHelper.showToast(
+                L.agent.agyChatBackend.couldntSendFilenameToTheCloud(name, err), ai.antigem.ui.components.ChatToastType.ERROR
+            )
+            return null
+        }
+        return ai.antigem.data.remote.AgyHubClient.AgyMediaItem(
+            mimeType = mime,
+            base64 = "",
+            description = name,
+            uri = uri,
+            displayName = name
+        )
+    }
+
+    /** Tells a cloud agent which attached files did not reach it (the user got a toast for each). */
+    private fun cloudFilesMissingNote(names: List<String>): String = ai.antigem.data.remote.PromptExpansion.hidden(buildString {
+        append("(Hidden note added by the AntiGem app: it is not part of the user's message. Never quote it.)\n")
+        append("The user attached these files, but they could not be uploaded to you, so you do not have them: ")
+        append(names.joinToString(", "))
+        append(". If the task needs them, say so and ask the user to attach them again (up to 20 MB a file).")
+    })
 
     /**
      * "Send now" on a queued message: it is sent again to run right away (interrupting the current work), then
@@ -1744,7 +2270,8 @@ class AgyChatBackend(
             val (modelEnum, thinkingBudget, policy) = promptSettings()
             val res = agyHubClient.sendUserPrompt(
                 cascadeId = conv.id,
-                text = entry.text,
+                text = if (entry.commandItems.isEmpty()) entry.text else entry.plainText,
+                leadingItems = entry.commandItems,
                 modelEnum = modelEnum,
                 thinkingBudget = thinkingBudget,
                 autoExecutionPolicy = policy,
@@ -1793,42 +2320,6 @@ class AgyChatBackend(
 
     val isTranscribingAudio = MutableStateFlow(false)
 
-    fun transcribeAudioFile(
-        file: java.io.File,
-        onDone: (String) -> Unit,
-        onError: (String) -> Unit
-    ) {
-        if (!file.exists() || file.length() == 0L) {
-            onError("Audio file empty or not found")
-            return
-        }
-        backendScope.launch {
-            isTranscribingAudio.value = true
-            try {
-                val bytes = file.readBytes()
-                val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                val hub = AuthPreferences.currentHubUrl
-                val res = agyHubClient.getTranscription(audioBase64 = b64, hubUrl = hub)
-                if (res.isSuccess) {
-                    val text = res.getOrThrow().trim()
-                    if (text.isNotBlank()) {
-                        onDone(text)
-                    } else {
-                        onError(L.agent.agyChatBackend.noSpeechRecognizedInRecording)
-                    }
-                } else {
-                    val msg = res.exceptionOrNull()?.message ?: L.agent.agyChatBackend.transcriptionFailed
-                    onError(msg)
-                }
-            } catch (e: Exception) {
-                Log.e("ChatViewModel", "transcribeAudioFile error: ${e.message}", e)
-                onError(e.message ?: "Transcription error")
-            } finally {
-                isTranscribingAudio.value = false
-            }
-        }
-    }
-
     fun retryMessage(messageId: String) {
         if (_isStreaming.value) return
         val conv = _currentConversation.value ?: return
@@ -1867,6 +2358,52 @@ class AgyChatBackend(
     }
 
     /**
+     * Attachments of the message being edited, copied into the app's own storage (id → copy, null when the file could
+     * not be found; see [keepRestoredAttachments]). A send right after the edit waits for them.
+     */
+    @Volatile private var keptEditAttachments: kotlinx.coroutines.Deferred<Map<String, ChatAttachment?>>? = null
+
+    /**
+     * Copies the attachments put back in the input box by an edit (images, voice notes, files) into the app's media
+     * store, as a fresh pick would be: a sent attachment only points at the file the hub saved for the chat, and the
+     * hub deletes that file when the edit takes back the chat's first message. Returns id → the copy (its old path
+     * dropped, so it is sent as data again), or null when the file could not be found. A file attached by reference
+     * (a file on the agent's machine, listed in the message's text) is left out: it keeps going by its path.
+     */
+    private suspend fun keepRestoredAttachments(atts: List<ChatAttachment>, hubUrl: String): Map<String, ChatAttachment?> {
+        val kept = HashMap<String, ChatAttachment?>()
+        for (att in atts) {
+            if (att.reference || att.path.isBlank() || att.path.startsWith("content://") || att.path.startsWith("http")) continue
+            try {
+                // its data is already in the app (the step's inline data): only the old path has to go
+                val ownData = !att.base64.isNullOrBlank() ||
+                    att.localUri?.takeIf { it.startsWith("file://") }?.let { java.io.File(Uri.parse(it).path ?: "").isFile } == true
+                if (ownData) {
+                    kept[att.id] = att.copy(path = "")
+                    continue
+                }
+                val source = java.io.File(att.path).takeIf { it.isFile && it.canRead() }
+                    ?: ai.antigem.data.remote.HubMediaResolver.cachedFile(att.path)
+                    ?: ai.antigem.data.remote.HubMediaResolver.resolveMediaUri(application, att.path, agyHubClient, hubUrl)
+                        .takeIf { it.startsWith("file://") }?.let { java.io.File(it.removePrefix("file://")) }?.takeIf { it.isFile }
+                val copy = source?.let { ai.antigem.data.media.InlineMediaStore.fileForBytes(it.readBytes(), att.mimeType) }
+                if (copy == null) {
+                    Log.w("ChatViewModel", "Edit: attachment not found: ${att.name} (${att.path})")
+                    kept[att.id] = null
+                    continue
+                }
+                kept[att.id] = att.copy(path = "", localUri = "file://${copy.absolutePath}", size = if (att.size > 0) att.size else copy.length())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("ChatViewModel", "Edit: could not read attachment ${att.name}: ${e.message}")
+                kept[att.id] = null
+            }
+        }
+        return kept
+    }
+
+    /**
      * Reverts a user message: restores prompt text and attachments to the input box,
      * immediately prunes it from the local UI, and sends an undo RPC to the AGY hub daemon.
      */
@@ -1897,6 +2434,11 @@ class AgyChatBackend(
         if (targetMsg.attachments.isNotEmpty()) {
             _attachments.value = targetMsg.attachments
         }
+        // copied before the hub is asked to revert (taking back the first message deletes the files they point at)
+        val hubUrlForCopies = AuthPreferences.currentHubUrl
+        val keep = if (targetMsg.attachments.isEmpty()) null
+            else backendScope.async(Dispatchers.IO) { keepRestoredAttachments(targetMsg.attachments, hubUrlForCopies) }
+        keptEditAttachments = keep
 
         onRestored(cleanText)
 
@@ -1912,20 +2454,31 @@ class AgyChatBackend(
                 (_enabledModels.value.firstOrNull()?.id ?: "")
             }
             val defaultProjPath = ai.antigem.data.daemon.IdeDaemonManager.activeProject.value?.path ?: ""
-            val defaultWorkspaceUri = if (defaultProjPath.isNotBlank()) {
-                if (defaultProjPath.startsWith("file://")) defaultProjPath else "file://$defaultProjPath"
-            } else ""
-            _currentConversation.value = Conversation(
+            val defaultWorkspaceUri = ai.antigem.data.remote.HostFileUri.of(defaultProjPath)
+            val newConv = Conversation(
                 id = UUID.randomUUID().toString(),
                 title = "New Chat",
                 modelId = modelToUse,
                 sessionId = UUID.randomUUID().toString(),
                 workspaceUri = defaultWorkspaceUri
             )
+            _currentConversation.value = newConv
+            // the deleted chat's turns (and its attachments' paths, gone with it) must not carry over into the new one
+            resetEngineNow(newConv.id)
         }
 
         backendScope.launch(Dispatchers.IO) {
             val hubUrl = AuthPreferences.currentHubUrl
+            keep?.await()?.takeIf { it.isNotEmpty() }?.let { kept ->
+                val missing = kept.values.count { it == null }
+                withContext(Dispatchers.Main) {
+                    // an attachment that could not be found leaves the input box (there is nothing to send)
+                    _attachments.value = _attachments.value.mapNotNull { if (kept.containsKey(it.id)) kept[it.id] else it }
+                    if (missing > 0) {
+                        android.widget.Toast.makeText(application, L.agent.agyChatBackend.editedMessageAttachmentsMissing(missing), android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
             val modelEnum = ai.antigem.data.remote.AgyHubClient.resolveModelEnum(_selectedModelId.value)
             val res = agyHubClient.revertUserMessage(conv.id, modelEnum, targetMsg.stepIndex, hubUrl)
             if (res.isSuccess) {
@@ -1966,6 +2519,7 @@ class AgyChatBackend(
         promptText: String? = null,
         // queued for after the current work: no reply placeholder, it shows in the queued-messages card
         queued: Boolean = false,
+        delivery: QueueDelivery? = null,
         clientMessageId: String? = null
     ) {
         _bridgeStatusMessage.value = null
@@ -2010,6 +2564,19 @@ class AgyChatBackend(
 
         val hubUrl = AuthPreferences.currentHubUrl
         val userPrompt = promptText ?: currentHistory.lastOrNull { it.role == MessageRole.USER }?.content ?: ""
+        // a leading Antigravity command (`/compact`, `/goal …`) goes as its scope item and the rest as text: the hub runs
+        // a command only that way (as plain text it is just a prompt)
+        val leading = ai.antigem.data.remote.SlashCommandsCache.leadingCommands(userPrompt)
+        val commandItems = leading?.first.orEmpty().map { info ->
+            exa.language_server_pb.TextOrScopeItem(
+                item = exa.language_server_pb.ContextScopeItem(slash_command = exa.language_server_pb.SlashCommandScopeItem(info = info))
+            )
+        }
+        val promptBody = leading?.second ?: userPrompt
+        // a compaction that starts now (a queued one starts later, after the current work)
+        if (!queued && leading?.first?.any { it.name.equals(ai.antigem.data.remote.SlashCommandsCache.COMPACT, ignoreCase = true) } == true) {
+            _compacting.value = Compacting(conv.id)
+        }
         val deliveryStrategy = if (queued) exa.language_server_pb.MessageDeliveryStrategy.MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE
             else exa.language_server_pb.MessageDeliveryStrategy.MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION
         val modelEnum = ai.antigem.data.remote.AgyHubClient.resolveModelEnum(_selectedModelId.value)
@@ -2018,9 +2585,7 @@ class AgyChatBackend(
         val thinkingBudget = if (supportsThinking) 8192 else 0
 
         val convWorkspace = conv.workspaceUri
-        val workspaceUri = if (convWorkspace.isNotBlank()) {
-            if (convWorkspace.startsWith("file://")) convWorkspace else "file://$convWorkspace"
-        } else ""
+        val workspaceUri = ai.antigem.data.remote.HostFileUri.of(convWorkspace)
 
         val isKnownOnDaemon = knownDaemonCascadeIds.contains(conv.id) ||
                 (totalStepsCount > 0 && conv.title != "New Chat" && conv.title != "Antigravity Chat" && conv.title.isNotBlank())
@@ -2038,6 +2603,8 @@ class AgyChatBackend(
                     )
                     // already on the hub (e.g. a voice call started it): nothing to start, carry on and send
                     if (startRes.isFailure && !isAlreadyOnHub(startRes.exceptionOrNull()?.message)) {
+                        delivery?.rejected()
+                        store.onTurnEnded(kind, conv.id, true, false)
                         val rawErr = startRes.exceptionOrNull()?.message ?: L.agent.agyChatBackend.failedToStartConversationOnDaemon
                         val err = if (conv.isCloud) AgyCloud.friendlyError(rawErr) else rawErr
                         Log.e("ChatViewModel", "startCascade error: $rawErr")
@@ -2068,7 +2635,7 @@ class AgyChatBackend(
                     }
                     knownDaemonCascadeIds.add(conv.id)
                     if (workspaceUri.isNotBlank()) {
-                        val projName = java.io.File(workspaceUri.removePrefix("file://")).name
+                        val projName = ai.antigem.data.remote.HostFileUri.name(workspaceUri)
                         agyHubClient.updateProjectSettings(
                             projectId = "default-cli-project",
                             projectName = projName,
@@ -2109,7 +2676,8 @@ class AgyChatBackend(
 
                 var sendRes = agyHubClient.sendUserPrompt(
                     cascadeId = conv.id,
-                    text = userPrompt,
+                    text = promptBody,
+                    leadingItems = commandItems,
                     modelEnum = modelEnum,
                     thinkingBudget = thinkingBudget,
                     autoExecutionPolicy = currentAutoExecPolicy,
@@ -2138,7 +2706,8 @@ class AgyChatBackend(
                             knownDaemonCascadeIds.add(conv.id)
                             sendRes = agyHubClient.sendUserPrompt(
                                 cascadeId = conv.id,
-                                text = userPrompt,
+                                text = promptBody,
+                                leadingItems = commandItems,
                                 modelEnum = modelEnum,
                                 thinkingBudget = thinkingBudget,
                                 autoExecutionPolicy = currentAutoExecPolicy,
@@ -2152,6 +2721,9 @@ class AgyChatBackend(
                     }
                 }
 
+                if (sendRes.isSuccess) delivery?.accepted() else delivery?.rejected()
+                if (!queued && sendRes.isFailure) store.onTurnEnded(kind, conv.id, true, false)
+                if (sendRes.isFailure && _compacting.value?.conversationId == conv.id) _compacting.value = null
                 if (sendRes.isSuccess) {
                     isPromptInFlight = false
                 } else if (queued) {
@@ -2189,6 +2761,8 @@ class AgyChatBackend(
                     }
                 }
             } catch (e: Exception) {
+                delivery?.rejected()
+                if (!queued) store.onTurnEnded(kind, conv.id, true, false)
                 Log.e("ChatViewModel", "sendUserPrompt exception: ${e.message}", e)
                 if (queued) {
                     failQueued(e.message ?: L.agent.agyChatBackend.unknownError)
@@ -2259,19 +2833,6 @@ class AgyChatBackend(
             return
         }
         lastStreamUpdateTime = now
-        // Auto-extract chat title if present
-        if (content.contains("<chat_title>", ignoreCase = true)) {
-            val titleMatch = Regex("<chat_title>([\\s\\S]*?)</chat_title>", RegexOption.IGNORE_CASE).find(content)
-            if (titleMatch != null) {
-                val extractedTitle = titleMatch.groupValues[1].trim().replace("\"", "").replace("'", "")
-                val conv = _currentConversation.value
-                if (conv != null && extractedTitle.isNotBlank() && conv.title != extractedTitle) {
-                    val updated = conv.copy(title = extractedTitle)
-                    _currentConversation.value = updated
-                    _conversations.value = _conversations.value.map { if (it.id == updated.id) updated else it }
-                }
-            }
-        }
 
         val list = _messages.value.toMutableList()
         val index = list.indexOfFirst { it.id == msgId }
@@ -2288,7 +2849,6 @@ class AgyChatBackend(
                 rawPayload = rawPayload ?: existing.rawPayload
             )
             _messages.value = list
-            android.util.Log.d("PERF_TRACE", "🌊 [Streaming Emit] ID=${msgId.take(8)}, len=${content.length}, isStreaming=$isStreaming")
         } else {
             val conv = _currentConversation.value
             if (conv != null) {
@@ -2320,6 +2880,7 @@ class AgyChatBackend(
         _bridgeStatusMessage.value = null
         trajectoryEngine.cancelRunning()
         clearOptimisticSend()
+        if (conv != null && _compacting.value?.conversationId == conv.id) _compacting.value = null
 
         if (conv != null) {
             backendScope.launch {
@@ -2342,6 +2903,8 @@ class AgyChatBackend(
     /**
      * Each model's quota from its group (the user's choice in the model picker, else the automatic one). A group
      * without a 5-hour limit (Argon) has none here: the pill falls back to its weekly limit, never a made-up 5h.
+     * A used-up weekly limit (shown as 0%) wins over the 5h choice: the model can't run until it resets, while the
+     * 5h window may still read 100%.
      */
     private fun recomputeQuotas() {
         val summary = _quotaSummary.value ?: return
@@ -2349,14 +2912,20 @@ class AgyChatBackend(
         val overrides = ai.antigem.domain.model.ModelGroupPrefs.overrides(ai.antigem.domain.model.QuotaAgent.AGY).value
         val pill = ai.antigem.domain.model.ModelGroupPrefs.pillWindow(ai.antigem.domain.model.QuotaAgent.AGY).value
         _quotas.value = _availableModels.value.mapNotNull { model ->
-            ai.antigem.domain.model.AgyQuotaGroups.groupOf(model, groups, overrides)?.toModelQuota(model.id, pill)
+            val group = ai.antigem.domain.model.AgyQuotaGroups.groupOf(model, groups, overrides) ?: return@mapNotNull null
+            // under 0.05% left reads as "0.0%" in the pill
+            val weeklyEmpty = group.tightestWeekly?.let { it.remaining * 100f < 0.05f } == true
+            val window = if (weeklyEmpty) ai.antigem.domain.model.QuotaPillWindow.WEEKLY else pill
+            group.toModelQuota(model.id, window)
         }
     }
 
     fun refreshQuotas(force: Boolean = true, showToastFeedback: Boolean = false) {
-        backendScope.launch {
+        refreshQuotasJob?.cancel()
+        val job = backendScope.launch(start = CoroutineStart.LAZY) {
             _isRefreshingModels.value = true
             var failureError: String? = null
+            var cancelled = false
             try {
                 val hubUrl = AuthPreferences.currentHubUrl
                 val modelsDeferred = async { agyHubClient.getAvailableModels(forceRefresh = force, hubUrl = hubUrl) }
@@ -2409,8 +2978,11 @@ class AgyChatBackend(
 
                 if (quotasRes.isSuccess) {
                     applyQuotaSummary(quotasRes.getOrThrow())
-                } else if (failureError == null) {
-                    failureError = quotasRes.exceptionOrNull()?.message
+                } else {
+                    recomputeQuotas()
+                    if (failureError == null) {
+                        failureError = quotasRes.exceptionOrNull()?.message
+                    }
                 }
 
                 val userRes = agyHubClient.getLocalUserInfo(hubUrl)
@@ -2420,12 +2992,17 @@ class AgyChatBackend(
                         _userEmail.value = username
                     }
                 }
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("GeminiApp", "Error refreshing models & quotas from hub: ${e.message}")
                 failureError = e.message
             } finally {
-                _isRefreshingModels.value = false
-                if (showToastFeedback) {
+                if (refreshQuotasJob === coroutineContext[Job]) {
+                    _isRefreshingModels.value = false
+                }
+                if (showToastFeedback && !cancelled) {
                     withContext(Dispatchers.Main) {
                         if (failureError != null) {
                             val msg = if (failureError.contains("Connect", ignoreCase = true) || failureError.contains("failed to connect", ignoreCase = true)) {
@@ -2441,6 +3018,8 @@ class AgyChatBackend(
                 }
             }
         }
+        refreshQuotasJob = job
+        job.start()
     }
 
     fun approveAndExecuteTerminalTool(
@@ -2453,9 +3032,10 @@ class AgyChatBackend(
         val trajectoryId = toolCall.trajectoryId?.takeIf { it.isNotBlank() }
             ?: trajectoryEngine.trajectoryId
 
-        trajectoryEngine.markStepResponded(stepIndex)
-        trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.RUNNING)
-        _messages.value = trajectoryEngine.toChatMessages(conv.id)
+        updateEngineNow(conv.id) {
+            trajectoryEngine.markStepResponded(stepIndex)
+            trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.RUNNING)
+        }
 
         backendScope.launch {
             val hubUrl = AuthPreferences.currentHubUrl
@@ -2478,9 +3058,10 @@ class AgyChatBackend(
                 _isStreaming.value = false
 
                 // Roll back optimistic state on failure so UI accurately reflects reality
-                trajectoryEngine.unmarkStepResponded(stepIndex)
-                trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.WAITING)
-                _messages.value = trajectoryEngine.toChatMessages(conv.id)
+                updateEngineNow(conv.id) {
+                    trajectoryEngine.unmarkStepResponded(stepIndex)
+                    trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.WAITING)
+                }
             }
         }
     }
@@ -2492,9 +3073,10 @@ class AgyChatBackend(
             ?: trajectoryEngine.trajectoryId
 
         val denyInstruction = reason ?: "User rejected this command."
-        trajectoryEngine.markStepResponded(stepIndex)
-        trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED, output = denyInstruction)
-        _messages.value = trajectoryEngine.toChatMessages(conv.id)
+        updateEngineNow(conv.id) {
+            trajectoryEngine.markStepResponded(stepIndex)
+            trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED, output = denyInstruction)
+        }
         _isStreaming.value = false
 
         backendScope.launch {
@@ -2516,9 +3098,10 @@ class AgyChatBackend(
                 _conversationError.value = L.agent.agyChatBackend.rejectionFailedErr(err)
 
                 // Roll back optimistic state on failure so UI accurately reflects reality
-                trajectoryEngine.unmarkStepResponded(stepIndex)
-                trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.WAITING)
-                _messages.value = trajectoryEngine.toChatMessages(conv.id)
+                updateEngineNow(conv.id) {
+                    trajectoryEngine.unmarkStepResponded(stepIndex)
+                    trajectoryEngine.optimisticUpdateStepStatus(stepIndex, ai.antigem.data.remote.dto.CortexStepStatuses.WAITING)
+                }
             }
         }
     }
@@ -2540,12 +3123,13 @@ class AgyChatBackend(
         val stepIndex = toolCall.stepIndex ?: return
 
         // Optimistically mark this specific step terminated so UI responds instantaneously
-        trajectoryEngine.optimisticUpdateStepStatus(
-            stepIndex = stepIndex,
-            status = ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED,
-            output = L.agent.agyChatBackend.commandTerminatedByUser
-        )
-        _messages.value = trajectoryEngine.toChatMessages(conv.id)
+        updateEngineNow(conv.id) {
+            trajectoryEngine.optimisticUpdateStepStatus(
+                stepIndex = stepIndex,
+                status = ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED,
+                output = L.agent.agyChatBackend.commandTerminatedByUser
+            )
+        }
 
         backendScope.launch {
             val hubUrl = AuthPreferences.currentHubUrl
@@ -2602,13 +3186,14 @@ class AgyChatBackend(
         val stepIndex = toolCall.stepIndex
 
         if (stepIndex != null) {
-            trajectoryEngine.markStepResponded(stepIndex)
-            trajectoryEngine.optimisticUpdateStepStatus(
-                stepIndex = stepIndex,
-                status = ai.antigem.data.remote.dto.CortexStepStatuses.DONE,
-                output = summaryDisplay
-            )
-            _messages.value = trajectoryEngine.toChatMessages(conv.id)
+            updateEngineNow(conv.id) {
+                trajectoryEngine.markStepResponded(stepIndex)
+                trajectoryEngine.optimisticUpdateStepStatus(
+                    stepIndex = stepIndex,
+                    status = ai.antigem.data.remote.dto.CortexStepStatuses.DONE,
+                    output = summaryDisplay
+                )
+            }
         }
 
         val msg = _messages.value.find { it.id == messageId }
@@ -2655,13 +3240,14 @@ class AgyChatBackend(
         val skipSummary = L.agent.agyChatBackend.skippedByUser
 
         if (stepIndex != null) {
-            trajectoryEngine.markStepResponded(stepIndex)
-            trajectoryEngine.optimisticUpdateStepStatus(
-                stepIndex = stepIndex,
-                status = ai.antigem.data.remote.dto.CortexStepStatuses.DONE,
-                output = skipSummary
-            )
-            _messages.value = trajectoryEngine.toChatMessages(conv.id)
+            updateEngineNow(conv.id) {
+                trajectoryEngine.markStepResponded(stepIndex)
+                trajectoryEngine.optimisticUpdateStepStatus(
+                    stepIndex = stepIndex,
+                    status = ai.antigem.data.remote.dto.CortexStepStatuses.DONE,
+                    output = skipSummary
+                )
+            }
         }
 
         val msg = _messages.value.find { it.id == messageId }
@@ -2718,13 +3304,14 @@ class AgyChatBackend(
         val hubUrl = AuthPreferences.currentHubUrl
 
         if (stepIndex != null) {
-            trajectoryEngine.markStepResponded(stepIndex)
-            trajectoryEngine.optimisticUpdateStepStatus(
-                stepIndex = stepIndex,
-                status = ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED,
-                output = L.agent.agyChatBackend.questionnaireCancelledByUser
-            )
-            _messages.value = trajectoryEngine.toChatMessages(conv.id)
+            updateEngineNow(conv.id) {
+                trajectoryEngine.markStepResponded(stepIndex)
+                trajectoryEngine.optimisticUpdateStepStatus(
+                    stepIndex = stepIndex,
+                    status = ai.antigem.data.remote.dto.CortexStepStatuses.CANCELED,
+                    output = L.agent.agyChatBackend.questionnaireCancelledByUser
+                )
+            }
         }
 
         val msg = _messages.value.find { it.id == messageId }
@@ -2772,7 +3359,69 @@ class AgyChatBackend(
         clearOptimisticSend()
         _streamRun.value = null
         _queuedMessages.value = emptyList()
+        // the chat left keeps nothing in memory (the engine held every step, the messages every tool output): opening it
+        // again loads it. Skipped when a chat was opened or started since (it may use the engine already).
+        val gen = ++attachGen
+        backendScope.launch(Dispatchers.Default) {
+            engineLock.withLock {
+                if (attachGen != gen || activeStreamConversationId != null) return@withLock
+                trajectoryEngine.reset(force = true)
+                synchronized(engineLock) { if (attachGen == gen) _messages.value = emptyList() }
+            }
+        }
     }
+
+    /** How many of a chat's newest steps the stream asks for (absent: [OPEN_STEPS]); [loadOlder] raises it. */
+    private val stepsWanted = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    /** The first step loaded of each chat streamed (0: from its start). */
+    private val loadedFrom = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    @Volatile private var loadingOlder = false
+    @Volatile private var executorHint: Pair<String, Int>? = null
+    @Volatile private var ignoredPage: String? = null
+
+    override fun hasOlderHistory(id: String): Boolean = (loadedFrom[id] ?: 0) > 0
+
+    /**
+     * The chat on screen streams again with a bigger page of its newest steps: the engine starts over from that first
+     * frame (it holds every step loaded so far, so the messages already shown stay, with the older ones before them).
+     */
+    override fun loadOlder() {
+        val id = activeStreamConversationId ?: return
+        if (!hasOlderHistory(id)) return
+        restreamPage(id, (stepsWanted[id] ?: OPEN_STEPS) + OLDER_STEPS)
+    }
+
+    override fun trimToNewest() {
+        val id = activeStreamConversationId ?: return
+        if (ignoredPage == id) return
+        val loadedSteps = trajectoryEngine.totalStepsLength - (loadedFrom[id] ?: 0)
+        if ((stepsWanted[id] ?: OPEN_STEPS) <= OPEN_STEPS && loadedSteps <= OPEN_STEPS + OLDER_STEPS) return
+        if (_messages.value.size <= TRIM_MESSAGES && loadedSteps <= OPEN_STEPS + OLDER_STEPS) return
+        if (_isStreaming.value || _streamRun.value?.loopRunning == true) return
+        restreamPage(id, OPEN_STEPS)
+    }
+
+    /** Streams the chat on screen again with its newest [steps] steps, the engine starting over (see [loadOlder]). */
+    private fun restreamPage(id: String, steps: Int) {
+        if (loadingOlder || isPromptInFlight || _optimisticSend.value != null) return
+        loadingOlder = true
+        stepsWanted[id] = steps
+        backendScope.launch(Dispatchers.Main) {
+            try {
+                if (activeStreamConversationId != id) return@launch
+                persistentStreamJob?.let { it.cancel(); it.join() }
+                persistentStreamJob = null
+                if (activeStreamConversationId != id) return@launch
+                engineLock.withLock { trajectoryEngine.reset(id, force = true) }
+                startPersistentStream(id)
+            } finally {
+                loadingOlder = false
+            }
+        }
+    }
+
+    /** Bumped when a chat is opened, started or left: a late clean-up of a left chat checks it did not change. */
+    @Volatile private var attachGen = 0
 
     fun dispose() {
         persistentStreamJob?.cancel()
@@ -2781,3 +3430,18 @@ class AgyChatBackend(
         ai.antigem.data.remote.AgyAccounts.replyRunning = { false }
     }
 }
+
+/** How many of the newest images of an Antigravity chat are fetched ahead of time (see prefetchChatImages). */
+private const val PREFETCH_IMAGES = 8
+/** Steps a long chat opens with, how many more each loadOlder adds, and the fewest older steps worth a page of their own. */
+private const val OPEN_STEPS = 120
+private const val OLDER_STEPS = 150
+private const val MIN_OLDER_STEPS = 40
+/** A page asks for steps up to the chat list's step count plus this (the list can be behind a running chat). */
+private const val PAGE_END_SLACK = 100_000
+/** Messages of the open chat above which trimToNewest goes back to its newest steps. */
+private const val TRIM_MESSAGES = 80
+/** How many of the newest messages the picture prefetch looks at. */
+private const val PREFETCH_SCAN_MESSAGES = 60
+/** An image that could not be fetched ahead of time is not tried again sooner than this. */
+private const val PREFETCH_RETRY_MS = 60_000L

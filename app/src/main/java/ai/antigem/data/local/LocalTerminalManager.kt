@@ -22,6 +22,15 @@ import ai.antigem.i18n.L
 const val UNIVERSAL_SSH_PATH =
     "export PATH=\"\$HOME/.local/bin:\$HOME/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/data/data/ai.antigem/files/usr/bin:/data/data/com.termux/files/usr/bin:\$PATH\"; "
 
+/**
+ * `ls`'s colors in the terminal: its own defaults, except that folders writable by everyone (777, e.g. made over adb)
+ * or sticky, and setuid / setgid files, are a colored name like any other instead of a name on a colored box. Those
+ * boxes put one theme color on another (blue on green, white on light blue) and were unreadable in almost every theme.
+ * Tools that read LS_COLORS (tree, fd, zsh completion) get the same full list. A shell setup of its own (dircolors) still wins.
+ */
+private const val TERMINAL_LS_COLORS =
+    "di=01;34:ln=01;36:pi=33:so=01;35:do=01;35:bd=01;33:cd=01;33:ex=01;32:su=01;31:sg=01;33:tw=01;34:ow=01;34:st=01;34"
+
 data class TmuxWindowInfo(
     val index: Int,
     val name: String,
@@ -87,7 +96,9 @@ class LocalPtySession(
     /** False for one-off runs (the Run panel): they show their own status, so no "Press Enter to close tab" line. */
     val showExitNotice: Boolean = true,
     /** Arguments for /system/bin/sh as they are (the Ubuntu chroot's bridge-log view); null: the normal shell. */
-    val rawShellArgs: Array<String>? = null
+    val rawShellArgs: Array<String>? = null,
+    /** The runtime already prepared off the main thread for this session, if any. */
+    preparedForChroot: Boolean? = null
 ) : TerminalSessionClient {
     private val TAG = "AntiGemTerminal"
 
@@ -136,13 +147,26 @@ class LocalPtySession(
     private var lastInfoRequestTime = 0L
     private var debouncedInfoJob: Job? = null
 
+    companion object {
+        internal fun prepareRuntime(context: Context, termux: Boolean) {
+            LocalEnvironmentManager.ensureZshDefaults(context)
+            if (!termux) return
+            LocalEnvironmentManager.ensureGlibcEnvironment(context)
+            LocalEnvironmentManager.ensureClaudeWrapper(context)
+            LocalEnvironmentManager.ensureOpenCodeWrapper(context)
+            ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context)
+            LocalEnvironmentManager.ensureTermuxApiDispatcher(context)
+            TermuxRelocation.ensurePackageHooks(context)
+        }
+    }
+
     init {
         Log.d(
             TAG,
             "[$id] Initializing session: name=$name, isSsh=$isSsh, winIdx=$tmuxWindowIndex, paneId=$initialPaneId, dir=$workingDirectory"
         )
-        // the local environment's zsh: Bangla/Hindi marks drawn joined, not as <09cd> (both the direct shell and tmux)
-        LocalEnvironmentManager.ensureZshDefaults(context)
+        val isChroot = !isSsh && (rawShellArgs != null || ai.antigem.data.local.chroot.ChrootManager.isActive(context))
+        if (isSsh || preparedForChroot != isChroot) prepareRuntime(context, termux = !isSsh && !isChroot)
         if (isSsh) {
             val safeCwd = context.filesDir.absolutePath
             val dummyBinary = when {
@@ -166,8 +190,6 @@ class LocalPtySession(
         } else {
             val safeCols = if (ptyCols > 0) ptyCols else if (LocalTerminalManager.lastKnownCols > 0) LocalTerminalManager.lastKnownCols else 80
             val safeRows = if (ptyRows > 0) ptyRows else if (LocalTerminalManager.lastKnownRows > 0) LocalTerminalManager.lastKnownRows else 24
-
-            val isChroot = rawShellArgs != null || ai.antigem.data.local.chroot.ChrootManager.isActive(context)
 
             if (isChroot) {
                 // the Ubuntu chroot: su runs chrootctl, which enters the chroot as its user (see ChrootManager)
@@ -207,12 +229,6 @@ class LocalPtySession(
                 val lib = LocalEnvironmentManager.getLibDir(context)
                 val home = LocalEnvironmentManager.getHomeDir(context)
                 val tmp = LocalEnvironmentManager.getTmpDir(context)
-
-                LocalEnvironmentManager.ensureGlibcEnvironment(context)
-                LocalEnvironmentManager.ensureClaudeWrapper(context)
-                ai.antigem.data.adb.DeviceAccess.ensureTerminalCommands(context)
-                LocalEnvironmentManager.ensureTermuxApiDispatcher(context)
-                TermuxRelocation.ensurePackageHooks(context)
 
                 val loginShellBinaries = arrayOf("login", "bash", "zsh", "fish", "sh")
 
@@ -255,6 +271,7 @@ class LocalPtySession(
                 envMap["TMPDIR"] = tmp.absolutePath
                 envMap["TERM"] = "xterm-256color"
                 envMap["COLORTERM"] = "truecolor"
+                if (envMap["LS_COLORS"].isNullOrEmpty()) envMap["LS_COLORS"] = TERMINAL_LS_COLORS
                 envMap["TERMUX_VERSION"] = "0.118.0"
                 envMap["TERMUX_MAIN_PACKAGE_NAME"] = context.packageName
                 envMap["TERMUX_APK_RELEASE"] = "GITHUB"
@@ -996,9 +1013,8 @@ class LocalPtySession(
     override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
         if (text.isEmpty()) return
         try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            val clip = android.content.ClipData.newPlainText("Terminal Text", text)
-            clipboard?.setPrimaryClip(clip)
+            // too big for the clipboard: SafeClipboard shows the error and nothing is copied
+            if (!ai.antigem.data.clipboard.SafeClipboard.copy(context, "Terminal Text", text)) return
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(context, L.local.terminalManager.copiedText, android.widget.Toast.LENGTH_SHORT).show()
             }
@@ -1454,7 +1470,14 @@ object LocalTerminalManager {
         try {
             val session = ai.antigem.data.ssh.SshSessionFactory.open(user = user, host = host, port = port, pass = pass, connectTimeoutMs = 4000)
             try {
-                val dirArg = if (!workingDir.isNullOrBlank()) "-c \"$workingDir\" " else ""
+                // single-quoted: a folder name (from a cloned repo or an archive) like $(…) must never run on the server
+                val q = ai.antigem.data.remote.RemoteServerManager::q
+                val dirArg = when {
+                    workingDir.isNullOrBlank() -> ""
+                    workingDir == "~" -> "-c \"\$HOME\" "
+                    workingDir.startsWith("~/") -> "-c \"\$HOME\"${q(workingDir.substring(1))} "
+                    else -> "-c ${q(workingDir)} "
+                }
                 val cmd = UNIVERSAL_SSH_PATH +
                         "tmux set-option -g base-index 1 2>/dev/null; " +
                         "tmux set-option -g renumber-windows off 2>/dev/null; " +
@@ -1696,13 +1719,16 @@ object LocalTerminalManager {
     fun closeAll() {
         Log.d(TAG, "[Manager] closeAll requested")
         val current = _sessions.value
-        val firstSsh = current.firstOrNull { it.isSsh }
-        if (firstSsh != null) {
-            val host = firstSsh.sshHost
-            val port = firstSsh.sshPort
-            val user = firstSsh.sshUser
-            val pass = firstSsh.sshPass
-            val windowIndices = current.mapNotNull { it.tmuxWindowIndex }
+        // one kill command per SSH server, with only that server's tmux windows
+        val sshServers = current.filter { it.isSsh && it.tmuxWindowIndex != null }
+            .groupBy { Triple(it.sshHost, it.sshPort, it.sshUser) }
+        for (serverSessions in sshServers.values) {
+            val first = serverSessions.first()
+            val host = first.sshHost
+            val port = first.sshPort
+            val user = first.sshUser
+            val pass = first.sshPass
+            val windowIndices = serverSessions.mapNotNull { it.tmuxWindowIndex }
             managerScope.launch(Dispatchers.IO) {
                 try {
                     val session = ai.antigem.data.ssh.SshSessionFactory.open(user = user, host = host, port = port, pass = pass, connectTimeoutMs = 4000)

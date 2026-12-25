@@ -5,7 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import ai.antigem.SafeComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.lifecycle.lifecycleScope
@@ -25,7 +25,7 @@ import ai.antigem.i18n.L
  * "Mini app" in Android's share sheet: pick which mini app gets what was shared. Files are copied into that app's
  * own folder (data/inbox/…), text and links go along as they are; the app gets it as an `intent` event.
  */
-class MiniAppShareActivity : ComponentActivity() {
+class MiniAppShareActivity : SafeComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val type = intent.type ?: "*/*"
@@ -34,13 +34,21 @@ class MiniAppShareActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val stream: Uri? = if (intent.action == Intent.ACTION_SEND_MULTIPLE) intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.firstOrNull()
             else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        // AntiGem's own private files are never copied into a mini app for another app
+        if (stream != null && !ai.antigem.data.files.IncomingUriGuard.allowed(this, intent, stream)) {
+            ai.antigem.data.files.IncomingUriGuard.toastRefused(this)
+            finish()
+            return
+        }
         // a mini app package (by type, name or contents): that's an install, not something for an app
         if (stream != null && intent.action == Intent.ACTION_SEND) {
             lifecycleScope.launch {
                 if (isPackage(stream, type)) {
-                    startActivity(Intent(this@MiniAppShareActivity, MiniAppInstallActivity::class.java).setAction(Intent.ACTION_VIEW)
+                    val install = Intent(this@MiniAppShareActivity, MiniAppInstallActivity::class.java).setAction(Intent.ACTION_VIEW)
                         .setDataAndType(stream, ai.antigem.data.miniapps.MiniAppSigning.MIME)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (ai.antigem.data.files.IncomingUriGuard.isAntiGemPrivate(this@MiniAppShareActivity, stream)) ai.antigem.data.files.IncomingUriGuard.signOwn(this@MiniAppShareActivity, install)
+                    startActivity(install)
                     finish()
                 } else showTargets(type, text, subject, stream)
             }
@@ -80,12 +88,14 @@ class MiniAppShareActivity : ComponentActivity() {
         }
         val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         setContent {
-            MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
-                ActionSheet(
-                    title = L.miniapps.miniAppShareActivity.sendToAMiniApp,
-                    items = targets.map { NativeDialog.SheetItem(it.id, it.name, if (it.signed) "▣" else "◇", false) },
-                    onDismiss = { finish() },
-                ) { id -> deliver(targets.first { it.id == id }, type, text, subject, stream) }
+            ai.antigem.i18n.ProvideAppLanguageDirection {
+                MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
+                    ActionSheet(
+                        title = L.miniapps.miniAppShareActivity.sendToAMiniApp,
+                        items = targets.map { NativeDialog.SheetItem(it.id, it.name, if (it.signed) "▣" else "◇", false) },
+                        onDismiss = { finish() },
+                    ) { id -> deliver(targets.first { it.id == id }, type, text, subject, stream) }
+                }
             }
         }
     }

@@ -42,6 +42,16 @@ import ai.antigem.ui.components.bouncyVerticalScroll
 import ai.antigem.ui.components.label
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
+import ai.antigem.ui.settings.SettingsSection
+import ai.antigem.ui.settings.search.SearchableSetting
+import ai.antigem.ui.settings.search.searchableSetting
+import ai.antigem.ui.components.mergedIntoRow
+import ai.antigem.ui.components.toggleRowSemantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 
 /**
  * Settings → Project checkpoints: on / off / per project, how long checkpoints are kept, and every project's
@@ -83,7 +93,10 @@ fun ProjectCheckpointsScreen() {
 
             SectionLabel(L.checkpoint.projectCheckpoints.checkpoints)
             val mode = s?.mode ?: CheckpointSettings.MODE_OFF
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.searchableSetting(
+                SettingsSection.PROJECT_CHECKPOINTS, L.checkpoint.projectCheckpoints.checkpoints, hint = L.checkpoint.projectCheckpoints.checkpointsWorkInGitProjectsOnly,
+                keywords = "restore undo git snapshot"
+            ), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
                     Triple(CheckpointSettings.MODE_OFF, L.common.off, L.checkpoint.projectCheckpoints.noCheckpointsAreMadeTheDefault),
                     Triple(CheckpointSettings.MODE_SELECTED, L.checkpoint.projectCheckpoints.projectsIChoose, L.checkpoint.projectCheckpoints.aNewChatInAProject),
@@ -115,17 +128,25 @@ fun ProjectCheckpointsScreen() {
                 SectionLabel(L.checkpoint.projectCheckpoints.keep)
                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        ChoiceRow(L.checkpoint.projectCheckpoints.deleteCheckpointsOlderThan, s.retentionDays, listOf(7 to "7 days", 30 to "30 days", 90 to "90 days", 0 to L.common.never)) {
-                            scope.launch { ProjectCheckpoints.updateSettings(retentionDays = it).onFailure(::toastError) }
+                        SearchableSetting(SettingsSection.PROJECT_CHECKPOINTS, L.checkpoint.projectCheckpoints.deleteCheckpointsOlderThan, hint = L.checkpoint.projectCheckpoints.oldCheckpointsAreRemovedAutomaticallyThe, keywords = "retention days age cleanup") {
+                            ChoiceRow(L.checkpoint.projectCheckpoints.deleteCheckpointsOlderThan, s.retentionDays, listOf(7 to "7 days", 30 to "30 days", 90 to "90 days", 0 to L.common.never)) {
+                                scope.launch { ProjectCheckpoints.updateSettings(retentionDays = it).onFailure(::toastError) }
+                            }
                         }
-                        ChoiceRow(L.checkpoint.projectCheckpoints.atMostPerChat, s.maxPerChat, listOf(50 to "50", 100 to "100", 200 to "200", 0 to L.checkpoint.projectCheckpoints.noLimit)) {
-                            scope.launch { ProjectCheckpoints.updateSettings(maxPerChat = it).onFailure(::toastError) }
+                        SearchableSetting(SettingsSection.PROJECT_CHECKPOINTS, L.checkpoint.projectCheckpoints.atMostPerChat, keywords = "limit count maximum") {
+                            ChoiceRow(L.checkpoint.projectCheckpoints.atMostPerChat, s.maxPerChat, listOf(50 to "50", 100 to "100", 200 to "200", 0 to L.checkpoint.projectCheckpoints.noLimit)) {
+                                scope.launch { ProjectCheckpoints.updateSettings(maxPerChat = it).onFailure(::toastError) }
+                            }
                         }
-                        ChoiceRow(L.checkpoint.projectCheckpoints.spacePerProject, s.maxProjectMb, listOf(200 to "200 MB", 500 to "500 MB", 1024 to "1 GB", 2048 to "2 GB", 0 to L.checkpoint.projectCheckpoints.noLimit)) {
-                            scope.launch { ProjectCheckpoints.updateSettings(maxProjectMb = it).onFailure(::toastError) }
+                        SearchableSetting(SettingsSection.PROJECT_CHECKPOINTS, L.checkpoint.projectCheckpoints.spacePerProject, keywords = "storage size limit disk") {
+                            ChoiceRow(L.checkpoint.projectCheckpoints.spacePerProject, s.maxProjectMb, listOf(200 to "200 MB", 500 to "500 MB", 1024 to "1 GB", 2048 to "2 GB", 0 to L.checkpoint.projectCheckpoints.noLimit)) {
+                                scope.launch { ProjectCheckpoints.updateSettings(maxProjectMb = it).onFailure(::toastError) }
+                            }
                         }
-                        ChoiceRow(L.checkpoint.projectCheckpoints.skipFilesLargerThan, s.maxFileMb, listOf(5 to "5 MB", 20 to "20 MB", 50 to "50 MB", 100 to "100 MB")) {
-                            scope.launch { ProjectCheckpoints.updateSettings(maxFileMb = it).onFailure(::toastError) }
+                        SearchableSetting(SettingsSection.PROJECT_CHECKPOINTS, L.checkpoint.projectCheckpoints.skipFilesLargerThan, keywords = "file size limit big") {
+                            ChoiceRow(L.checkpoint.projectCheckpoints.skipFilesLargerThan, s.maxFileMb, listOf(5 to "5 MB", 20 to "20 MB", 50 to "50 MB", 100 to "100 MB")) {
+                                scope.launch { ProjectCheckpoints.updateSettings(maxFileMb = it).onFailure(::toastError) }
+                            }
                         }
                         Text(
                             L.checkpoint.projectCheckpoints.oldCheckpointsAreRemovedAutomaticallyThe,
@@ -189,7 +210,7 @@ fun ProjectCheckpointsScreen() {
             cleanFor = null
             scope.launch {
                 ProjectCheckpoints.delete(p.path, olderThanDays = days).fold(
-                    { r -> AppToastHelper.showToast(L.checkpoint.projectCheckpoints.deletedDeletedCheckpointValueFormatbytes(r.deleted, if (r.deleted == 1) "" else "s", formatBytes((r.sizeBefore - r.sizeAfter).coerceAtLeast(0))), ChatToastType.SUCCESS) },
+                    { r -> AppToastHelper.showToast(L.checkpoint.projectCheckpoints.deletedCheckpointsFreed(r.deleted, formatBytes((r.sizeBefore - r.sizeAfter).coerceAtLeast(0))), ChatToastType.SUCCESS) },
                     ::toastError
                 )
             }
@@ -205,8 +226,8 @@ fun ProjectCheckpointsScreen() {
             text = {
                 Column {
                     Text(L.checkpoint.projectCheckpoints.everyCheckpointOfNameIsDeleted(p.name, formatBytes(p.sizeBytes)), fontSize = 14.sp, lineHeight = 20.sp)
-                    Row(Modifier.padding(top = 10.dp).clickable { forget = !forget }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = forget, onCheckedChange = { forget = it })
+                    Row(Modifier.padding(top = 10.dp).clickable { forget = !forget }.semantics { role = Role.Checkbox; toggleableState = ToggleableState(forget) }, verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = forget, onCheckedChange = { forget = it }, modifier = Modifier.mergedIntoRow())
                         Text(L.checkpoint.projectCheckpoints.alsoForgetMyAnswerForThis, fontSize = 13.5.sp)
                     }
                 }
@@ -271,7 +292,7 @@ private fun ProjectCard(
     }
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.toggleRowSemantics(switchOn, onToggle, enabled = mode != CheckpointSettings.MODE_OFF && p.exists)) {
                 Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(color.copy(alpha = 0.13f)), contentAlignment = Alignment.Center) {
                     Icon(Icons.Outlined.Folder, null, tint = color, modifier = Modifier.size(19.dp))
                 }
@@ -280,7 +301,7 @@ private fun ProjectCard(
                     Text(p.name, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(p.path, fontSize = 11.sp, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Switch(checked = switchOn, enabled = mode != CheckpointSettings.MODE_OFF && p.exists, onCheckedChange = onToggle)
+                Switch(checked = switchOn, enabled = mode != CheckpointSettings.MODE_OFF && p.exists, onCheckedChange = onToggle, modifier = Modifier.mergedIntoRow())
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {

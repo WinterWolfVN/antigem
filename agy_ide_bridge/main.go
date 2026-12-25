@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -20,18 +21,25 @@ import (
 
 	// DNS for Android (no /etc/resolv.conf there); a package so `go build main.go` includes it too
 	_ "gemini-server/pkg/androiddns"
+	// Let's Encrypt roots for Android 7.0 (its system store has none); see pkg/androidcerts
+	_ "gemini-server/pkg/androidcerts"
+	"gemini-server/pkg/attention"
 	"gemini-server/pkg/checkpoint"
 	"gemini-server/pkg/claude"
 	"gemini-server/pkg/codex"
 	"gemini-server/pkg/config"
+	"gemini-server/pkg/dsh"
 	"gemini-server/pkg/handlers"
 	"gemini-server/pkg/hub"
+	"gemini-server/pkg/localllm"
 	"gemini-server/pkg/memory"
+	"gemini-server/pkg/nativehost"
 	"gemini-server/pkg/opencode"
 	"gemini-server/pkg/plugins"
 	"gemini-server/pkg/relocate"
 	"gemini-server/pkg/runlog"
 	"gemini-server/pkg/security"
+	"gemini-server/pkg/term"
 	"gemini-server/pkg/ws"
 )
 
@@ -47,7 +55,11 @@ Flags:
   --claude-bin <path>       Custom path to the Claude Code CLI (default: claude on PATH)
   --opencode-bin <path>     Custom path to the OpenCode CLI (default: opencode on PATH or ~/.opencode/bin)
   --codex-bin <path>        Custom path to the Codex CLI (default: codex on PATH or ~/.local/bin)
+  --dsh-bin <path>          Custom DeepSeek Harness dsh executable (default: the app-installed one in ~/.local/share/dsh)
   -t, --token <token>       12-character security token for API & AGY CSRF obfuscation
+                            (without it: the one saved in ~/.antigem_bridge/csrf_token.txt, or a new one)
+  --show-token              Print the full token in the banner even when the output is not a terminal
+  --no-proxy-headers        Never take the client address from X-Forwarded-For (for the phone: no reverse proxy there)
   -f, --force, --f          Force start AGY Hub automatically without prompting
   -p, --port <port>         Port for the Go IDE Server (default: 1234)
   --bind <address>          Address the IDE Server listens on (default: 127.0.0.1; use 0.0.0.0 only to reach it directly from other machines)
@@ -58,6 +70,12 @@ Flags:
   --no-claude               Disable Claude Code (no /api/claude endpoints, never runs the claude CLI)
   --no-opencode             Disable OpenCode (no /api/opencode endpoints, never runs the opencode CLI)
   --no-codex                Disable Codex (no /api/codex endpoints, never runs the codex CLI)
+  --no-dsh                  Disable DeepSeek Harness (no /api/dsh endpoints, never runs dsh)
+  --no-agy-patch            Never patch the agy binary (desktop): the hub keeps the standard x-codeium-csrf-token header
+  --no-telemetry            Block AGY hub Clearcut uploads through an authenticated loopback proxy
+  --agy-data-dir <name>     agy history folder under ~/.gemini (default antigravity-cli; antigravity, antigravity-ide)
+  --native-host [--socket <path>]
+                            Chrome native messaging host of the AntiGem browser extension (started by Chrome)
   -d, --dir <path>          Custom workspace directory
   -h, --help                Show help documentation`)
 }
@@ -133,11 +151,25 @@ func formatHumanCrash(p interface{}, rawStack []byte) (reason string, location s
 	return reason, "Unknown internal code location"
 }
 
+// stdoutIsTerminal: true when the bridge prints to a terminal (a person runs it), false for a pipe or a file.
+func stdoutIsTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func main() {
 	// `agy_ide_bridge relocate-debs …`: AntiGem's apt hook and dpkg wrapper rewrite Termux .debs with it (see
 	// pkg/relocate); nothing of the bridge itself starts
 	if len(os.Args) > 1 && os.Args[1] == "relocate-debs" {
 		os.Exit(relocate.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	// Chrome native messaging host of the AntiGem browser extension (desktop): stdin/stdout belong to Chrome, so
+	// dispatch before anything else runs or prints. On Windows Chrome starts the bridge itself (no wrapper script adds
+	// the flag): its first argument is then the caller's origin
+	for _, a := range os.Args[1:] {
+		if a == "--native-host" || strings.HasPrefix(a, "chrome-extension://") {
+			os.Exit(nativehost.Run(nativehost.ParseArgs(os.Args[1:])))
+		}
 	}
 
 	cfg := config.LoadConfig()
@@ -150,9 +182,14 @@ func main() {
 	var noOpenCode bool
 	var customCodexBin string
 	var noCodex bool
+	var customDshBin string
+	var noDsh bool
+	var noAgyPatch bool
+	var noTelemetry bool
 	var forceStart bool
 	var skipHub bool
 	var cliToken string
+	var showToken bool
 	var tzOffsetSec int
 	var tzName string
 	hubPort := "1235"
@@ -184,6 +221,12 @@ func main() {
 				cliToken = os.Args[i+1]
 				i++
 			}
+		case arg == "--show-token":
+			showToken = true
+		case arg == "--no-proxy-headers":
+			security.TrustProxyHeaders = false
+		case arg == "--no-telemetry":
+			noTelemetry = true
 		case arg == "-f" || arg == "--f" || arg == "--force" || arg == "-force":
 			forceStart = true
 		case arg == "--no-hub" || arg == "-n" || arg == "--skip-hub":
@@ -208,6 +251,28 @@ func main() {
 			}
 		case arg == "--no-codex":
 			noCodex = true
+		case strings.HasPrefix(arg, "--dsh-bin="):
+			customDshBin = strings.TrimPrefix(arg, "--dsh-bin=")
+		case arg == "--dsh-bin":
+			if i+1 < len(os.Args) {
+				customDshBin = os.Args[i+1]
+				i++
+			}
+		case arg == "--no-dsh":
+			noDsh = true
+		case arg == "--no-agy-patch":
+			noAgyPatch = true
+		case arg == "--agy-data-dir":
+			// which ~/.gemini/<name> history the hub uses (antigravity-cli, antigravity, antigravity-ide)
+			if i+1 < len(os.Args) {
+				name := filepath.Base(strings.TrimSpace(os.Args[i+1]))
+				if name != "" && name != "." && name != "/" {
+					cfg.AppDataDir = filepath.Join(cfg.HomeDir, ".gemini", name)
+					cfg.BrainDir = filepath.Join(cfg.AppDataDir, "brain")
+					cfg.TokenFile = filepath.Join(cfg.AppDataDir, "antigravity-oauth-token")
+				}
+				i++
+			}
 		case strings.HasPrefix(arg, "--port="):
 			cfg.Port = strings.TrimPrefix(arg, "--port=")
 		case arg == "-p" || arg == "--port":
@@ -313,6 +378,13 @@ func main() {
 		fmt.Printf(" \033[31m[!] AGY Discovery Warning:\033[0m %v\n", err)
 	}
 
+	// The full token only on a terminal (someone started the bridge by hand) or with --show-token. The app runs the
+	// bridge through `| tee` into a log file, which gets the masked form. Checked before the run log replaces stdout.
+	shownToken, shownHeader := security.MaskSecret(secToken), security.MaskSecret(framedHeader)
+	if showToken || stdoutIsTerminal() {
+		shownToken, shownHeader = secToken, framedHeader
+	}
+
 	// everything printed from here on also goes to ~/logs/agy-ide-bridge_<date>_<time>.log (one file per start)
 	runLogFile := runlog.Start(cfg.HomeDir)
 
@@ -326,8 +398,8 @@ func main() {
 	if resolvedAgyBin != "" {
 		fmt.Printf("  \033[1m• AGY Binary:\033[0m       %s\n", resolvedAgyBin)
 	}
-	fmt.Printf("  \033[1;33m• Security Token:\033[0m   %s\n", secToken)
-	fmt.Printf("  \033[1;36m• Framed Header:\033[0m    %s\n", framedHeader)
+	fmt.Printf("  \033[1;33m• Security Token:\033[0m   %s\n", shownToken)
+	fmt.Printf("  \033[1;36m• Framed Header:\033[0m    %s\n", shownHeader)
 	fmt.Printf("  \033[1m• Local Time:\033[0m       %s\n", time.Now().Format("2006-01-02 15:04:05 MST"))
 	if runLogFile != nil {
 		fmt.Printf("  \033[1m• Log File:\033[0m         %s\n", runLogFile.Path)
@@ -335,10 +407,21 @@ func main() {
 	fmt.Println("\033[1;36m============================================================\033[0m")
 
 	var hubMgr *hub.HubManager
+	agyWeb := hub.NewWebProxy(hub.DefaultWebProxyDir())
 
 	wsHub := ws.NewHub(cfg)
 	h := handlers.NewHandler(cfg, hubMgr)
 	h.SetHub(wsHub)
+	h.SecToken = secToken
+	h.StartArgs = os.Args
+	if runLogFile != nil {
+		h.RunLogPath = runLogFile.Path
+	}
+	for name, off := range map[string]bool{"antigravity": skipHub, "claude": noClaude, "opencode": noOpenCode, "codex": noCodex, "dsh": noDsh} {
+		if off {
+			h.AgentsOff = append(h.AgentsOff, name)
+		}
+	}
 
 	mux := http.NewServeMux()
 
@@ -381,6 +464,38 @@ func main() {
 		mux.Handle("/api/codex/", codexMgr)
 	}
 
+	// DeepSeek Harness: installed by the bridge (pinned version, Android fixes) into ~/.local/share/dsh; off with --no-dsh
+	var dshMgr *dsh.Manager
+	if noDsh {
+		mux.HandleFunc("/api/dsh/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"success":false,"disabled":true,"error":"DeepSeek Harness is turned off in the app"}`))
+		})
+	} else {
+		dshMgr = dsh.NewManager(cfg.HomeDir, cfg.WorkspaceDir, customDshBin)
+		mux.Handle("/api/dsh/", dshMgr)
+	}
+
+	// What every Claude / OpenCode / Codex / DeepSeek Harness chat waits for and how its turns end, sent to the app over /ws as it
+	// changes (its notifications, in-app banner and floating pet), and answers given outside the chat
+	attn := attention.Default()
+	attn.SetSink(wsHub.Broadcast)
+	mux.Handle("/api/attention", attn)
+	mux.Handle("/api/attention/", attn)
+	if claudeMgr != nil {
+		attn.Handle(attention.Claude, claudeMgr.AnswerAttention)
+	}
+	if openCodeMgr != nil {
+		attn.Handle(attention.OpenCode, openCodeMgr.AnswerAttention)
+	}
+	if codexMgr != nil {
+		attn.Handle(attention.Codex, codexMgr.AnswerAttention)
+	}
+	if dshMgr != nil {
+		attn.Handle(attention.DSH, dshMgr.AnswerAttention)
+	}
+
 	// Project checkpoints: a hidden copy of the project before each chat message (any agent), restore with preview
 	mux.Handle("/api/checkpoints/", checkpoint.NewManager(cfg.HomeDir))
 
@@ -392,14 +507,61 @@ func main() {
 	mux.Handle("/api/custom-plugins/", pluginMgr)
 
 	// Each agent's own skills folder (add from GitHub, update, remove) and Antigravity plugins from GitHub
-	mux.Handle("/api/agent-skills/", plugins.NewAgentSkills(pluginMgr, cfg.HomeDir, func() string {
+	agentSkills := plugins.NewAgentSkills(pluginMgr, cfg.HomeDir, func() string {
 		if hubMgr != nil {
 			if p := hubMgr.GetAgyBin(); p != "" {
 				return p
 			}
 		}
 		return hub.InstallerAgyPath()
-	}))
+	})
+	// Codex's custom providers learn what a model can do from the models.dev catalog OpenCode's providers use
+	if codexMgr != nil && openCodeMgr != nil {
+		oc := openCodeMgr
+		codexMgr.DescribeModels = func(ctx context.Context, entries []map[string]interface{}) []codex.ModelCaps {
+			in := oc.DescribeModels(ctx, entries)
+			out := make([]codex.ModelCaps, len(in))
+			for i, c := range in {
+				out[i] = codex.ModelCaps{Images: c.Images, Reasoning: c.Reasoning, Context: c.Context, Output: c.Output, Detected: c.Detected}
+			}
+			return out
+		}
+	}
+	// DeepSeek Harness's custom providers too (and Ollama's own answer about each model)
+	if dshMgr != nil && openCodeMgr != nil {
+		oc := openCodeMgr
+		dshMgr.DescribeModels = func(ctx context.Context, entries []map[string]interface{}) []dsh.ModelCaps {
+			in := oc.DescribeModels(ctx, entries)
+			out := make([]dsh.ModelCaps, len(in))
+			for i, c := range in {
+				out[i] = dsh.ModelCaps{Images: c.Images, Reasoning: c.Reasoning, Tools: c.Tools, Context: c.Context, Output: c.Output, Detected: c.Detected}
+			}
+			return out
+		}
+		dshMgr.OllamaCaps = func(ctx context.Context, base, key string, entries []map[string]interface{}, nativeList bool) map[string]dsh.ModelCaps {
+			in := opencode.OllamaModelCaps(ctx, base, key, entries, nativeList)
+			if in == nil {
+				return nil
+			}
+			out := make(map[string]dsh.ModelCaps, len(in))
+			for id, c := range in {
+				out[id] = dsh.ModelCaps{Images: c.Images, Reasoning: c.Reasoning, Tools: c.Tools, Context: c.Context, Output: c.Output, Detected: c.Detected}
+			}
+			return out
+		}
+	}
+	// turning skills off and on: Codex keeps it through its app-server, OpenCode in the bridge's OpenCode config
+	if codexMgr != nil {
+		agentSkills.Toggles.CodexCall = codexMgr.Call
+	}
+	if openCodeMgr != nil {
+		agentSkills.Toggles.OpenCodeDisabled = openCodeMgr.DisabledSkills
+		agentSkills.Toggles.OpenCodeSet = openCodeMgr.SetSkillEnabled
+	}
+	mux.Handle("/api/agent-skills/", agentSkills)
+
+	// On-device models (LiteRT-LM, run by the app on the phone's GPU): the runtime and model downloads
+	mux.Handle("/api/localllm/", localllm.NewManager(cfg.HomeDir))
 
 	// REST Endpoints
 	mux.HandleFunc("/api/health", h.HealthHandler)
@@ -410,9 +572,17 @@ func main() {
 	mux.HandleFunc("/api/auth/forward-callback", h.ForwardLoginCallbackHandler)
 	mux.HandleFunc("/api/server/info", h.ServerInfoHandler)
 	mux.HandleFunc("/api/agy/cli", h.AgyCliHandler)
+	mux.HandleFunc("/api/agy/cli/uninstall-info", h.AgyCliUninstallInfoHandler)
 	mux.HandleFunc("/api/agy/cli/install", h.AgyCliInstallHandler)
 	mux.HandleFunc("/api/agy/cli/update", h.AgyCliUpdateHandler)
+	mux.HandleFunc("/api/agy/cli/uninstall", h.AgyCliUninstallHandler)
 	mux.HandleFunc("/api/agy/hub/diag", h.AgyHubDiagHandler)
+	// browser access to agy's own web UI through a cookie-guarded proxy (pkg/hub/webproxy.go)
+	mux.Handle("/api/agy/web", agyWeb)
+	mux.Handle("/api/agy/web/", agyWeb)
+	mux.HandleFunc("/api/agy/step", h.AgyStepHandler)
+	mux.HandleFunc("/api/agy/memory-steps", h.AgyStepHandler)
+	mux.HandleFunc("/api/debug/report", h.DebugReportHandler)
 	mux.HandleFunc("/api/agy/accounts", h.AgyAccountsHandler)
 	mux.HandleFunc("/api/agy/accounts/", h.AgyAccountsHandler)
 	mux.HandleFunc("/api/models", h.ModelsHandler)
@@ -442,6 +612,8 @@ func main() {
 	mux.HandleFunc("/api/fs/archive/list", h.FsArchiveListHandler)
 	mux.HandleFunc("/api/fs/search", h.FsSearchHandler)
 	mux.HandleFunc("/api/fs/raw", h.FsRawHandler)
+	// a web page shown in the chat (html_app block naming an .html file): only files inside its folder
+	mux.HandleFunc("/api/fs/site", h.FsSiteHandler)
 	mux.HandleFunc("/api/fs/upload", h.FsUploadHandler)
 	mux.HandleFunc("/api/tree", h.FileTreeHandler)
 	mux.HandleFunc("/api/file/read", h.FileReadHandler)
@@ -451,6 +623,10 @@ func main() {
 	mux.HandleFunc("/api/file/delete", h.FileDeleteHandler)
 	mux.HandleFunc("/api/file/rename", h.FileRenameHandler)
 	mux.HandleFunc("/api/file/copy", h.FileCopyHandler)
+	// the browser version's Terminal panel (antigem-web only; pkg/term): shells that outlive a page reload
+	mux.HandleFunc("/api/term/ws", term.WSHandler)
+	mux.HandleFunc("/api/term/list", term.ListHandler)
+	mux.HandleFunc("/api/term/kill", term.KillHandler)
 	mux.HandleFunc("/api/search", h.FileSearchHandler)
 	mux.HandleFunc("/api/upload", h.UploadHandler)
 	mux.HandleFunc("/api/mcp/config", h.McpConfigHandler)
@@ -523,14 +699,10 @@ func main() {
 	mux.Handle("/artifacts/", h.ArtifactsFileServer())
 	mux.Handle("/attachments/", h.AttachmentsFileServer())
 
-	// WebSocket Endpoint
+	// WebSocket Endpoint: the only path that upgrades (the catch-all below never does)
 	mux.HandleFunc("/ws", wsHub.ServeWS)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.ToLower(r.Header.Get("Upgrade")) == "websocket" {
-			wsHub.ServeWS(w, r)
-			return
-		}
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte(fmt.Sprintf("antiGem IDE Server running on :%s\n", cfg.Port)))
@@ -568,12 +740,24 @@ func main() {
 		}
 
 		var reqPayload string
+		// JSON and other non-upload bodies: never more than 256 MB in memory (uploads stream to disk and keep no cap)
+		if r.Body != nil && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") &&
+			!strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") {
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
+		}
 		// raw uploads (Files screen) can be gigabytes: never read them into memory for logging
 		if r.Body != nil && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") &&
 			!strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") {
-			bodyBytes, err := io.ReadAll(r.Body)
+			// only the start is read for the log (this runs before the token check: an anonymous client must not
+			// make the bridge hold a huge body); the handler still gets the whole body, the start put back in front
+			bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+			if len(bodyBytes) > 0 {
+				r.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(bodyBytes), r.Body), r.Body}
+			}
 			if err == nil && len(bodyBytes) > 0 {
-				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 				trimmed := strings.TrimSpace(string(bodyBytes))
 				if len(trimmed) > 300 {
 					reqPayload = trimmed[:300] + "... (truncated)"
@@ -693,11 +877,16 @@ func main() {
 
 	// Always initialize HubManager (the handlers use it); with --no-hub it is disabled: no monitoring, no probes
 	hubMgr = hub.NewHubManager(hubPort, cfg.WorkspaceDir, cfg.AppDataDir, secToken, resolvedAgyBin)
+	hubMgr.NoPatch = noAgyPatch
+	hubMgr.BlockTelemetry = noTelemetry
+	hub.OnlyOwnHub = noAgyPatch
 	if skipHub {
 		hubMgr.Disabled = true
 		hubMgr.SetStopped()
 	}
 	h.HubManager = hubMgr
+	h.OnResetWebProxy = agyWeb.Reset
+	agyWeb.Attach(hubMgr)
 	wsHub.StatusProv = hubMgr
 	wsHub.HubPort = hubPort
 	hubMgr.OnLoginURL = h.HandleLoginURL
@@ -735,6 +924,10 @@ func main() {
 	if codexMgr != nil {
 		codexMgr.StopAll()
 	}
+	if dshMgr != nil {
+		dshMgr.StopAll()
+	}
+	agyWeb.Close()
 	if hubMgr != nil {
 		hubMgr.Stop()
 	}

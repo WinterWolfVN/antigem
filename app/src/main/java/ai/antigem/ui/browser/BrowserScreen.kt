@@ -1,12 +1,27 @@
 package ai.antigem.ui.browser
 
+import ai.antigem.ui.components.showFilePickerUnavailable
+import ai.antigem.ui.components.tryLaunchFilePicker
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.MediaStore
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -58,6 +73,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
+import ai.antigem.ui.components.hiddenWhileOffscreen
 import androidx.compose.ui.graphics.toArgb
 
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,6 +102,21 @@ import ai.antigem.theme.ClaudeTerracotta
 import java.net.URLEncoder
 import kotlinx.coroutines.launch
 import ai.antigem.i18n.L
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.traversalIndex
+import androidx.compose.foundation.selection.toggleable
 
 /**
  * Tab model representing a live web session with its own state and WebView.
@@ -134,6 +165,7 @@ fun BrowserScreen(
     var showTabOverview by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showClearDataConfirm by remember { mutableStateOf(false) }
+    var showCdpEndpoint by remember { mutableStateOf(false) }
     var isControlsVisible by remember { mutableStateOf(true) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     var footerHeightPx by remember { mutableFloatStateOf(0f) }
@@ -146,10 +178,158 @@ fun BrowserScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    // Initialize speed dial shortcuts and typed history from storage
+    // Initialize speed dial shortcuts, typed history, and browser settings from storage
     LaunchedEffect(Unit) {
+        sessionManager.loadSettingsIfNeeded(context)
         sessionManager.loadShortcutsIfNeeded(context)
         sessionManager.loadHistoryIfNeeded(context)
+    }
+
+    val hostActivity = remember(context) {
+        var c: Context? = context
+        while (c is ContextWrapper && c !is Activity) c = c.baseContext
+        c as? Activity
+    }
+    val chooserState = remember { BrowserFileChooserState() }
+    val pickerContract = remember { ActivityResultContracts.StartActivityForResult() }
+    val permissionContract = remember { ActivityResultContracts.RequestPermission() }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(contract = pickerContract) { result ->
+        val req = chooserState.activeRequest
+        chooserState.activeRequest = null
+        val camFile = chooserState.pendingCameraFile
+        val camUri = chooserState.pendingCameraUri
+        val allowMultiple = req?.params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val (uris, usedCameraFile) = extractPickedUris(
+            resultCode = result.resultCode,
+            data = result.data,
+            allowMultiple = allowMultiple,
+            cameraFile = camFile,
+            cameraUri = camUri
+        )
+        chooserState.clearTempCameraFile(deleteFile = !usedCameraFile)
+        req?.finish(uris)
+    }
+
+    fun launchPickerIntent(
+        request: BrowserSessionManager.ActiveFileChooser,
+        primaryIntent: Intent,
+        fallbackIntent: Intent?
+    ): Boolean {
+        chooserState.activeRequest = request
+        val launchedPrimary = runCatching { filePickerLauncher.tryLaunchFilePicker(primaryIntent) }.getOrDefault(false)
+        if (launchedPrimary) return true
+        chooserState.clearTempCameraFile(deleteFile = true)
+        if (fallbackIntent != null && fallbackIntent !== primaryIntent) {
+            val launchedFallback = runCatching { filePickerLauncher.tryLaunchFilePicker(fallbackIntent) }.getOrDefault(false)
+            if (launchedFallback) return true
+        }
+        val allowMultiple = request.params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val launchedPlain = runCatching {
+            filePickerLauncher.tryLaunchFilePicker(buildFallbackPickerIntent(allowMultiple))
+        }.getOrDefault(false)
+        if (launchedPlain) return true
+        chooserState.activeRequest = null
+        showFilePickerUnavailable(context)
+        return false
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(contract = permissionContract) { granted ->
+        val req = chooserState.pendingCaptureRequest ?: return@rememberLauncherForActivityResult
+        val video = chooserState.pendingCaptureVideo
+        val fallback = chooserState.pendingCaptureFallbackIntent
+        chooserState.clearPendingCapture()
+        if (req.isFinished) return@rememberLauncherForActivityResult
+
+        val launched = if (granted) {
+            val target = createBrowserCaptureTarget(context, video)
+            if (target != null) {
+                chooserState.pendingCameraFile = target.first
+                chooserState.pendingCameraUri = target.second
+                launchPickerIntent(req, buildCameraCaptureIntent(target.second, video), fallback)
+            } else {
+                fallback?.let { launchPickerIntent(req, it, null) } ?: false
+            }
+        } else {
+            fallback?.let { launchPickerIntent(req, it, null) } ?: false
+        }
+        if (!launched) req.finish(null)
+    }
+
+    val currentFileChooserHandler by rememberUpdatedState<(BrowserSessionManager.ActiveFileChooser) -> Boolean> { request ->
+        chooserState.cancelAll()
+        val params = request.params
+        val allowMultiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val mimeTypes = parseAcceptedMimeTypes(params)
+        val acceptsAll = mimeTypes.isEmpty()
+        val acceptsImage = mimeTypes.any { it.startsWith("image/") }
+        val acceptsVideo = mimeTypes.any { it.startsWith("video/") }
+        val contentIntent = buildContentPickerIntent(mimeTypes, allowMultiple)
+        val isCapture = params?.isCaptureEnabled == true && (acceptsImage || acceptsVideo || acceptsAll)
+        val hasCameraPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (isCapture) {
+            val video = acceptsVideo && !acceptsImage
+            if (hasCameraPerm) {
+                val target = createBrowserCaptureTarget(context, video)
+                if (target != null) {
+                    chooserState.pendingCameraFile = target.first
+                    chooserState.pendingCameraUri = target.second
+                    launchPickerIntent(request, buildCameraCaptureIntent(target.second, video), contentIntent)
+                } else {
+                    launchPickerIntent(request, contentIntent, null)
+                }
+            } else {
+                chooserState.pendingCaptureRequest = request
+                chooserState.pendingCaptureVideo = video
+                chooserState.pendingCaptureFallbackIntent = contentIntent
+                val asked = runCatching {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }.isSuccess
+                if (asked) {
+                    true
+                } else {
+                    chooserState.clearPendingCapture()
+                    launchPickerIntent(request, contentIntent, null)
+                }
+            }
+        } else {
+            val offerCamera = hasCameraPerm && (acceptsImage || acceptsVideo)
+            val video = acceptsVideo && !acceptsImage
+            val captureTarget = if (offerCamera) createBrowserCaptureTarget(context, video) else null
+            val chooserTitle = params?.title?.takeIf { it.isNotBlank() }
+            val intentToLaunch = if (captureTarget != null) {
+                chooserState.pendingCameraFile = captureTarget.first
+                chooserState.pendingCameraUri = captureTarget.second
+                val camIntent = buildCameraCaptureIntent(captureTarget.second, video)
+                Intent.createChooser(contentIntent, chooserTitle).apply {
+                    putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(camIntent))
+                }
+            } else if (chooserTitle != null) {
+                Intent.createChooser(contentIntent, chooserTitle)
+            } else {
+                contentIntent
+            }
+            launchPickerIntent(request, intentToLaunch, contentIntent)
+        }
+    }
+
+    DisposableEffect(hostActivity) {
+        if (hostActivity == null) {
+            onDispose { chooserState.cancelAll() }
+        } else {
+            val handler: (BrowserSessionManager.ActiveFileChooser) -> Boolean = { req ->
+                currentFileChooserHandler(req)
+            }
+            sessionManager.registerFileChooserHandler(hostActivity, handler)
+            onDispose {
+                sessionManager.unregisterFileChooserHandler(hostActivity, handler)
+                chooserState.cancelAll()
+            }
+        }
     }
 
     // Ensure at least one tab exists when opening browser
@@ -353,7 +533,8 @@ fun BrowserScreen(
                             .height(44.dp)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
-                                indication = null
+                                indication = null,
+                                onClickLabel = L.browser.screen.searchOrTypeUrl
                             ) {
                                 if (!isAddressFocused) {
                                     shouldSelectAllOnNextValueChange = true
@@ -472,7 +653,8 @@ fun BrowserScreen(
                                                 fontSize = 14.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.clearAndSetSemantics { }
                                             )
                                         }
                                         Box(modifier = Modifier.graphicsLayer { alpha = if (showHostOnly) 0f else 1f }) {
@@ -584,7 +766,10 @@ fun BrowserScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
-                                .clickable {
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = L.browser.screen.openTabSwitcher
+                                ) {
                                     activeTab?.capturePreview()
                                     showTabOverview = true
                                 },
@@ -604,13 +789,16 @@ fun BrowserScreen(
                                     text = if (tabCount > 99) ":)" else "$tabCount",
                                     fontSize = if (tabCount > 9) 10.sp else 11.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f)
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                                    modifier = Modifier.clearAndSetSemantics {
+                                        contentDescription = L.browser.screen.tabsCount(tabCount)
+                                    }
                                 )
                             }
                         }
 
                         BrowserBarIconButton(
-                            icon = Icons.Rounded.MoreHoriz,
+                            icon = Icons.Rounded.Menu,
                             contentDescription = L.browser.screen.moreOptions,
                             tint = if (showMoreMenu) ClaudeTerracotta else null,
                             onClick = { showMoreMenu = true }
@@ -628,6 +816,7 @@ fun BrowserScreen(
                 .imePadding()
         ) {
             // Persistent WebViews in fixed full-screen overlay architecture
+            val coveredForTalkBack = ai.antigem.ui.components.LocalCoveredForTalkBack.current
             tabs.forEach { tab ->
                 key(tab.id) {
                     val isActive = tab.id == activeTabId
@@ -647,6 +836,8 @@ fun BrowserScreen(
                                 alpha = if (isActive && !isHomePage) 1f else 0f
                                 translationX = if (isActive && !isHomePage) 0f else -20000f
                             }
+                            // a background tab: out of TalkBack's and the keyboard's reach (draws the same)
+                            .hiddenWhileOffscreen(isActive && !isHomePage && !isAddressFocused)
                     ) {
                         AndroidView(
                             factory = { ctx ->
@@ -673,6 +864,11 @@ fun BrowserScreen(
                                     container.addView(wv)
                                 }
                                 tab.webView = wv
+                                // the page inside a WebView isn't in Compose's tree: hide a background tab's (or one under
+                                // the page overview) from TalkBack here
+                                container.importantForAccessibility =
+                                    if (tabOnScreen && !isAddressFocused && !coveredForTalkBack) android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                    else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                                 wv.setBackgroundColor(android.graphics.Color.WHITE)
                                 @Suppress("DEPRECATION")
                                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -703,6 +899,7 @@ fun BrowserScreen(
                         if (tab.blocksUserInput) {
                             BrowserAiLockOverlay(
                                 busy = tab.aiBusy,
+                                onScreen = isActive && isVisible,
                                 onUnlock = { tab.userUnlocked = true }
                             )
                         }
@@ -747,6 +944,7 @@ fun BrowserScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(bottom = paddingValues.calculateBottomPadding())
+                        .hiddenWhileOffscreen(!isAddressFocused)
                 ) {
                     SpeedDialHomeView(
                         shortcuts = sessionManager.shortcuts,
@@ -799,6 +997,7 @@ fun BrowserScreen(
         BrowserMenuSheet(
             activeTab = activeTab,
             hasActivePage = hasActivePage,
+            fileUploadEnabled = sessionManager.fileUploadEnabled,
             onDismiss = { showMoreMenu = false },
             onNewTab = { addNewTab() },
             onReload = {
@@ -816,13 +1015,21 @@ fun BrowserScreen(
                     }
                 }
             },
+            onToggleFileUpload = { enabled ->
+                sessionManager.setFileUploadEnabled(context, enabled)
+            },
             onClearTabCache = {
                 activeTab?.webView?.clearCache(true)
                 android.widget.Toast.makeText(context, L.browser.screen.tabCacheCleared, android.widget.Toast.LENGTH_SHORT).show()
             },
             onClearBrowsingData = { showClearDataConfirm = true },
+            onAutomationEndpoint = { showCdpEndpoint = true },
             onCloseBrowser = { onClose() }
         )
+    }
+
+    if (showCdpEndpoint) {
+        ai.antigem.ui.browser.mcp.CdpEndpointSheet(onDismiss = { showCdpEndpoint = false })
     }
 
     if (showClearDataConfirm) {
@@ -904,7 +1111,7 @@ private fun BrowserBarIconButton(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -921,13 +1128,16 @@ private fun BrowserBarIconButton(
 private fun BrowserMenuSheet(
     activeTab: BrowserTab?,
     hasActivePage: Boolean,
+    fileUploadEnabled: Boolean,
     onDismiss: () -> Unit,
     onNewTab: () -> Unit,
     onReload: () -> Unit,
     onToggleDesktop: () -> Unit,
     onToggleDevTools: () -> Unit,
+    onToggleFileUpload: (Boolean) -> Unit,
     onClearTabCache: () -> Unit,
     onClearBrowsingData: () -> Unit,
+    onAutomationEndpoint: () -> Unit,
     onCloseBrowser: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1036,6 +1246,7 @@ private fun BrowserMenuSheet(
                     icon = Icons.Rounded.DesktopWindows,
                     label = L.browser.screen.desktop,
                     active = activeTab?.isDesktopMode == true,
+                    isSwitch = true,
                     modifier = Modifier.weight(1f),
                     onClick = { closeThen(onToggleDesktop) }
                 )
@@ -1043,6 +1254,7 @@ private fun BrowserMenuSheet(
                     icon = Icons.Rounded.Code,
                     label = "DevTools",
                     active = activeTab?.isDevToolsEnabled == true,
+                    isSwitch = true,
                     modifier = Modifier.weight(1f),
                     onClick = { closeThen(onToggleDevTools) }
                 )
@@ -1074,6 +1286,30 @@ private fun BrowserMenuSheet(
                             color = dividerColor
                         )
                     }
+                    val endpoint by ai.antigem.ui.browser.mcp.CdpEndpoint.state.collectAsState()
+                    BrowserMenuRow(
+                        icon = Icons.Rounded.Hub,
+                        title = L.browser.cdp.menuTitle,
+                        subtitle = if (endpoint.enabled) L.browser.cdp.menuOn else L.browser.cdp.menuOff,
+                        onClick = { closeThen(onAutomationEndpoint) }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 60.dp),
+                        thickness = 0.5.dp,
+                        color = dividerColor
+                    )
+                    BrowserMenuToggleRow(
+                        icon = Icons.Rounded.UploadFile,
+                        title = L.browser.screen.fileUploads,
+                        subtitle = if (fileUploadEnabled) L.browser.screen.allowSitesToOpenTheFilePicker else L.browser.screen.fileUploadsDisabled,
+                        checked = fileUploadEnabled,
+                        onCheckedChange = onToggleFileUpload
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 60.dp),
+                        thickness = 0.5.dp,
+                        color = dividerColor
+                    )
                     BrowserMenuRow(
                         icon = Icons.Rounded.CleaningServices,
                         title = L.browser.screen.clearTabCache,
@@ -1120,7 +1356,9 @@ private fun BrowserMenuTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    active: Boolean = false
+    active: Boolean = false,
+    // an on/off tile (Desktop, DevTools): TalkBack says "Switch, On / Off" instead of "Button"
+    isSwitch: Boolean = false
 ) {
     val container by animateColorAsState(
         targetValue = if (active) ClaudeTerracotta.copy(alpha = 0.14f) else ai.antigem.theme.AppColors.fill,
@@ -1139,7 +1377,10 @@ private fun BrowserMenuTile(
                 BorderStroke(1.dp, if (active) ClaudeTerracotta.copy(alpha = 0.35f) else Color.Transparent),
                 RoundedCornerShape(18.dp)
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .then(
+                if (isSwitch) Modifier.toggleable(value = active, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
+                else Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            )
             .padding(vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1172,7 +1413,7 @@ private fun BrowserMenuRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1202,6 +1443,194 @@ private fun BrowserMenuRow(
 }
 
 @Composable
+private fun BrowserMenuToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val color = MaterialTheme.colorScheme.onSurface
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = color.copy(alpha = 0.8f),
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(22.dp))
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = color
+            )
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null
+        )
+    }
+}
+
+private class BrowserFileChooserState {
+    var activeRequest: BrowserSessionManager.ActiveFileChooser? = null
+    var pendingCameraFile: File? = null
+    var pendingCameraUri: Uri? = null
+
+    var pendingCaptureRequest: BrowserSessionManager.ActiveFileChooser? = null
+    var pendingCaptureVideo: Boolean = false
+    var pendingCaptureFallbackIntent: Intent? = null
+
+    fun clearTempCameraFile(deleteFile: Boolean) {
+        if (deleteFile) {
+            runCatching { pendingCameraFile?.delete() }
+        }
+        pendingCameraFile = null
+        pendingCameraUri = null
+    }
+
+    fun clearPendingCapture() {
+        pendingCaptureRequest = null
+        pendingCaptureVideo = false
+        pendingCaptureFallbackIntent = null
+    }
+
+    fun cancelAll() {
+        val active = activeRequest
+        activeRequest = null
+        val pendingCapture = pendingCaptureRequest
+        clearPendingCapture()
+        clearTempCameraFile(deleteFile = true)
+        active?.finish(null)
+        if (pendingCapture != null && pendingCapture !== active) {
+            pendingCapture.finish(null)
+        }
+    }
+}
+
+private fun parseAcceptedMimeTypes(params: WebChromeClient.FileChooserParams?): List<String> {
+    val rawTokens = params?.acceptTypes.orEmpty()
+        .flatMap { it.split(',') }
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+    if (rawTokens.isEmpty()) return emptyList()
+
+    val resolved = LinkedHashSet<String>()
+    val mimeMap = MimeTypeMap.getSingleton()
+    for (token in rawTokens) {
+        if (token == "*/*" || token == "*") return emptyList()
+        if (token.startsWith(".")) {
+            val ext = token.removePrefix(".")
+            val mime = mimeMap.getMimeTypeFromExtension(ext) ?: return emptyList()
+            resolved.add(if (mime == "image/jpg") "image/jpeg" else mime)
+        } else if (token.contains('/')) {
+            resolved.add(if (token == "image/jpg") "image/jpeg" else token)
+        } else {
+            return emptyList()
+        }
+    }
+    return resolved.toList()
+}
+
+private fun buildContentPickerIntent(mimeTypes: List<String>, allowMultiple: Boolean): Intent {
+    return Intent(Intent.ACTION_GET_CONTENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        when {
+            mimeTypes.isEmpty() -> type = "*/*"
+            mimeTypes.size == 1 -> type = mimeTypes[0]
+            else -> {
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+        }
+        if (allowMultiple) {
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+    }
+}
+
+private fun buildFallbackPickerIntent(allowMultiple: Boolean): Intent =
+    Intent(Intent.ACTION_GET_CONTENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    }
+
+private fun createBrowserCaptureTarget(context: Context, video: Boolean): Pair<File, Uri>? = runCatching {
+    val dir = File(context.cacheDir, "browser-capture").apply {
+        mkdirs()
+        val cutoff = System.currentTimeMillis() - 86_400_000L
+        listFiles()?.forEach { old -> if (old.lastModified() < cutoff) old.delete() }
+    }
+    val file = File(
+        dir,
+        (if (video) "VID_" else "IMG_") + System.currentTimeMillis() + if (video) ".mp4" else ".jpg"
+    )
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    file to uri
+}.getOrNull()
+
+private fun buildCameraCaptureIntent(uri: Uri, video: Boolean): Intent {
+    val action = if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE
+    return Intent(action).apply {
+        putExtra(MediaStore.EXTRA_OUTPUT, uri)
+        addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        clipData = ClipData.newRawUri("", uri)
+    }
+}
+
+private fun extractPickedUris(
+    resultCode: Int,
+    data: Intent?,
+    allowMultiple: Boolean,
+    cameraFile: File?,
+    cameraUri: Uri?
+): Pair<Array<Uri>?, Boolean> {
+    if (resultCode != Activity.RESULT_OK) {
+        return null to false
+    }
+    val collected = ArrayList<Uri>()
+    data?.clipData?.let { clip ->
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { collected.add(it) }
+        }
+    }
+    if (collected.isEmpty()) {
+        data?.data?.let { collected.add(it) }
+    }
+    if (collected.isEmpty()) {
+        WebChromeClient.FileChooserParams.parseResult(resultCode, data)?.let { parsed ->
+            collected.addAll(parsed)
+        }
+    }
+    if (collected.isNotEmpty()) {
+        val result = if (allowMultiple) collected.toTypedArray() else arrayOf(collected[0])
+        return result to false
+    }
+    if (cameraFile != null && cameraUri != null && cameraFile.exists() && cameraFile.length() > 0L) {
+        return arrayOf(cameraUri) to true
+    }
+    return null to false
+}
+
+@Composable
 private fun SearchHistoryOverlay(
     currentInput: String,
     historyItems: List<BrowserSessionManager.TypedHistoryItem>,
@@ -1224,20 +1653,24 @@ private fun SearchHistoryOverlay(
         }
     }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.5f))
-            .clickable { onDismiss() }
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        // The dim backdrop: a tap outside the card closes it. It is a sibling BEHIND the card, not its parent: a
+        // clickable parent would swallow the card's texts ("Recent searches") into one screen-wide "Dismiss" item for
+        // TalkBack. The card (a Surface) keeps taps from reaching it; TalkBack reaches it after the card.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .clickable(role = Role.Button) { onDismiss() }
+                .semantics {
+                    contentDescription = L.common.dismiss
+                    traversalIndex = 1f
+                }
+        )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {}, // consume clicks inside card to prevent dismiss
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             shape = RoundedCornerShape(16.dp),
             color = ai.antigem.theme.AppColors.card,
             shadowElevation = 8.dp,
@@ -1253,7 +1686,7 @@ private fun SearchHistoryOverlay(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onSelectHistory(trimmed) }
+                            .clickable(role = Role.Button) { onSelectHistory(trimmed) }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1313,7 +1746,8 @@ private fun SearchHistoryOverlay(
                             text = if (trimmed.isBlank()) L.browser.screen.recentSearches else L.browser.screen.historySuggestions,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                            modifier = Modifier.semantics { heading() }
                         )
                         if (trimmed.isBlank() && historyItems.isNotEmpty()) {
                             Text(
@@ -1323,7 +1757,7 @@ private fun SearchHistoryOverlay(
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
-                                    .clickable { onClearAllHistory() }
+                                    .clickable(role = Role.Button) { onClearAllHistory() }
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
@@ -1338,7 +1772,7 @@ private fun SearchHistoryOverlay(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelectHistory(item.url) }
+                                    .clickable(role = Role.Button) { onSelectHistory(item.url) }
                                     .padding(horizontal = 14.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -1561,6 +1995,11 @@ private fun ShortcutItemView(
     Column(
         modifier = Modifier
             .width(62.dp)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick(label = L.common.open) { onClick(); true }
+                onLongClick(label = L.browser.screen.removeShortcut) { onLongClick(); true }
+            }
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { onClick() },
@@ -1574,7 +2013,8 @@ private fun ShortcutItemView(
                 .size(52.dp)
                 .clip(CircleShape)
                 .background(circleBg)
-                .border(BorderStroke(1.dp, circleBorder), CircleShape),
+                .border(BorderStroke(1.dp, circleBorder), CircleShape)
+                .clearAndSetSemantics { },
             contentAlignment = Alignment.Center
         ) {
             when {
@@ -1635,7 +2075,7 @@ private fun AddShortcutItemView(
     Column(
         modifier = Modifier
             .width(62.dp)
-            .clickable { onClick() },
+            .clickable(role = Role.Button) { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
@@ -1663,7 +2103,8 @@ private fun AddShortcutItemView(
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
             maxLines = 1,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            modifier = Modifier.clearAndSetSemantics { }
         )
     }
 }
@@ -1735,7 +2176,7 @@ private fun TabOverviewScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
-                            modifier = Modifier.size(26.dp),
+                            modifier = Modifier.size(26.dp).clearAndSetSemantics { },
                             shape = RoundedCornerShape(6.dp),
                             color = Color.Transparent,
                             border = BorderStroke(1.8.dp, MaterialTheme.colorScheme.onSurface)
@@ -1751,10 +2192,11 @@ private fun TabOverviewScreen(
                         }
 
                         Text(
-                            text = "Tabs (${tabs.size})",
+                            text = L.browser.screen.tabsTitle(tabs.size),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.semantics { heading() }
                         )
                     }
 
@@ -1859,7 +2301,8 @@ private fun TabOverviewScreen(
                             text = L.browser.screen.tabClosed,
                             color = Color.White,
                             fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                         )
                         Text(
                             text = L.common.undo,
@@ -1868,7 +2311,7 @@ private fun TabOverviewScreen(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     val toRestore = recentlyClosedTab
                                     if (toRestore != null) {
                                         BrowserSessionManager.instance.addNewTab(
@@ -1952,7 +2395,13 @@ private fun TabCardView(
                     }
                 )
             }
-            .clickable { onClick() },
+            .semantics {
+                if (isSelected) stateDescription = L.browser.screen.selectedTab
+                customActions = listOf(
+                    CustomAccessibilityAction(L.browser.screen.closeTab) { onClose(); true }
+                )
+            }
+            .clickable(role = Role.Button) { onClick() },
         shape = RoundedCornerShape(14.dp),
         color = ai.antigem.theme.AppColors.card,
         border = BorderStroke(
@@ -2010,7 +2459,13 @@ private fun TabCardView(
                             modifier = Modifier.size(12.dp)
                         )
                         Spacer(modifier = Modifier.width(3.dp))
-                        Text(L.browser.screen.ai, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = ClaudeTerracotta)
+                        Text(
+                            text = L.browser.screen.ai,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ClaudeTerracotta,
+                            modifier = Modifier.clearAndSetSemantics { }
+                        )
                     }
                 }
 
@@ -2148,7 +2603,11 @@ fun BrowserDiagnosticOverlay(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = ai.antigem.theme.AppColors.onBackground,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -2199,7 +2658,11 @@ fun BrowserDiagnosticOverlay(
                         onClick = { showDetails = !showDetails },
                         shape = RoundedCornerShape(8.dp),
                         color = Color.Transparent,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                stateDescription = if (showDetails) L.components.a11y.expanded else L.components.a11y.collapsed
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(vertical = 4.dp),
@@ -2207,7 +2670,7 @@ fun BrowserDiagnosticOverlay(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Text(
-                                text = if (showDetails) L.browser.screen.hideDiagnosticLogs else "Show Diagnostic Logs (${recentLogs.size})",
+                                text = if (showDetails) L.browser.screen.hideDiagnosticLogs else L.browser.screen.showDiagnosticLogsCount(recentLogs.size),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = ClaudeTerracotta
@@ -2301,12 +2764,16 @@ fun BrowserDiagnosticOverlay(
  * it offers a temporary unlock.
  */
 @Composable
-private fun BrowserAiLockOverlay(busy: Boolean, onUnlock: () -> Unit) {
+private fun BrowserAiLockOverlay(busy: Boolean, onScreen: Boolean, onUnlock: () -> Unit) {
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        keyboardController?.hide()
-        focusManager.clearFocus(force = true)
+    // Only while this tab is on screen: the browser stays composed behind chat/Jarvis, and hide()/clearFocus act on
+    // the whole app, so a plugin starting in the background would close the keyboard the user is typing with
+    androidx.compose.runtime.LaunchedEffect(onScreen) {
+        if (onScreen) {
+            keyboardController?.hide()
+            focusManager.clearFocus(force = true)
+        }
     }
     Box(
         modifier = Modifier
@@ -2342,7 +2809,8 @@ private fun BrowserAiLockOverlay(busy: Boolean, onUnlock: () -> Unit) {
                     text = if (busy) L.browser.screen.aiIsWorking else L.browser.screen.controlledByAi,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    color = Color.White
+                    color = Color.White,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                 )
                 if (!busy) {
                     Spacer(modifier = Modifier.width(4.dp))

@@ -21,8 +21,9 @@ import (
 // the app connects those with a key through OpenCode's own integration API.
 
 const (
-	KindOpenAI    = "openai"    // POST {base}/chat/completions
-	KindAnthropic = "anthropic" // POST {base}/messages
+	KindOpenAI          = "openai"           // POST {base}/chat/completions
+	KindOpenAIResponses = "openai-responses" // POST {base}/responses (gateways that only serve the Responses API)
+	KindAnthropic       = "anthropic"        // POST {base}/messages
 )
 
 var providerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
@@ -34,20 +35,120 @@ type CustomModel struct {
 	MaxOutput     int64  `json:"max_output_tokens,omitempty"`
 	// Reasoning: the model streams its thinking (OpenAI-compatible "reasoning_content").
 	Reasoning bool `json:"reasoning,omitempty"`
+	// Efforts: reasoning effort variants written into OpenCode's config ("none", "minimal", "low", "medium", "high", "xhigh", "max").
+	Efforts []string `json:"efforts,omitempty"`
 	// NoTools: the model cannot call tools (OpenCode then only chats with it).
 	NoTools bool `json:"no_tools,omitempty"`
 	// Images: the model reads images.
 	Images bool `json:"images,omitempty"`
 }
 
+var canonicalEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+var adaptiveClaudeRe = regexp.MustCompile(`(?:^|[/._-])claude-(?:(?:opus|sonnet|haiku)-(?:4[.-][6-9]|[5-9](?:[.-]\d+)?)|(?:4[.-][6-9]|[5-9](?:[.-]\d+)?)-(?:opus|sonnet|haiku)|fable)(?:$|[^0-9])`)
+
+func normalizeEfforts(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, raw := range in {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "off" {
+			s = "none"
+		}
+		seen[s] = true
+	}
+	var out []string
+	for _, lvl := range canonicalEfforts {
+		if seen[lvl] {
+			out = append(out, lvl)
+		}
+	}
+	return out
+}
+
+// hasThinkingEffort reports whether efforts includes at least one active reasoning level (other than "none").
+func hasThinkingEffort(efforts []string) bool {
+	for _, lvl := range efforts {
+		if lvl != "none" {
+			return true
+		}
+	}
+	return false
+}
+
+func isAdaptiveClaudeModel(modelID string) bool {
+	return adaptiveClaudeRe.MatchString(strings.ToLower(strings.TrimSpace(modelID)))
+}
+
+func anthropicThinkingBudget(level string) int {
+	switch level {
+	case "minimal":
+		return 1024
+	case "low":
+		return 4096
+	case "medium":
+		return 10000
+	case "high":
+		return 16000
+	case "xhigh":
+		return 24000
+	case "max":
+		return 32000
+	default:
+		return 10000
+	}
+}
+
+// variantsForModel turns a model's configured efforts into OpenCode v2 model variants for the provider protocol.
+func variantsForModel(kind, modelID string, efforts []string) []map[string]interface{} {
+	efforts = normalizeEfforts(efforts)
+	if len(efforts) == 0 {
+		return nil
+	}
+	adaptive := kind == KindAnthropic && isAdaptiveClaudeModel(modelID)
+	out := make([]map[string]interface{}, 0, len(efforts))
+	for _, lvl := range efforts {
+		var settings map[string]interface{}
+		switch kind {
+		case KindOpenAIResponses:
+			if lvl == "none" {
+				settings = map[string]interface{}{"reasoningEffort": "none"}
+			} else {
+				settings = map[string]interface{}{"reasoningEffort": lvl, "reasoningSummary": "auto"}
+			}
+		case KindAnthropic:
+			if lvl == "none" {
+				settings = map[string]interface{}{"thinking": map[string]interface{}{"type": "disabled"}}
+			} else if adaptive {
+				settings = map[string]interface{}{
+					"thinking": map[string]interface{}{"type": "adaptive", "display": "summarized"},
+					"effort":   lvl,
+				}
+			} else {
+				settings = map[string]interface{}{
+					"thinking": map[string]interface{}{"type": "enabled", "budgetTokens": anthropicThinkingBudget(lvl)},
+				}
+			}
+		default: // KindOpenAI (Chat Completions)
+			settings = map[string]interface{}{"reasoningEffort": lvl}
+		}
+		out = append(out, map[string]interface{}{"id": lvl, "settings": settings})
+	}
+	return out
+}
+
 type CustomProvider struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Kind    string            `json:"kind"`
-	BaseURL string            `json:"base_url"`
-	APIKey  string            `json:"api_key,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Models  []CustomModel     `json:"models"`
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Kind       string            `json:"kind"`
+	BaseURL    string            `json:"base_url"`
+	APIKey     string            `json:"api_key,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	// TimeoutSec is the response header / stream chunk timeout in seconds; 0 = OpenCode's default.
+	TimeoutSec int           `json:"timeout_sec,omitempty"`
+	Models     []CustomModel `json:"models"`
 }
 
 // publicProvider is what the app gets back: never the key, only whether one is set and its last characters.
@@ -118,6 +219,8 @@ func (m *Manager) writeConfig() error {
 		pkg := "@opencode/ai/providers/openai-compatible"
 		if p.Kind == KindAnthropic {
 			pkg = "@opencode/ai/providers/anthropic-compatible"
+		} else if p.Kind == KindOpenAIResponses {
+			pkg = "@opencode/ai/providers/openai-compatible/responses"
 		}
 		settings := map[string]interface{}{"baseURL": strings.TrimRight(p.BaseURL, "/")}
 		if p.APIKey != "" {
@@ -125,6 +228,11 @@ func (m *Manager) writeConfig() error {
 		} else {
 			// local servers (Ollama, LM Studio) take no key, but the SDK wants one
 			settings["apiKey"] = "none"
+		}
+		if p.TimeoutSec > 0 {
+			ms := p.TimeoutSec * 1000
+			settings["headerTimeout"] = ms
+			settings["chunkTimeout"] = ms
 		}
 		models := map[string]interface{}{}
 		for _, md := range p.Models {
@@ -149,8 +257,12 @@ func (m *Manager) writeConfig() error {
 			// OpenCode v2 has no "reasoning" capability: one model with it makes OpenCode drop the whole provider. A
 			// reasoning model is told by the field its thinking streams in instead (an Anthropic one sends thinking blocks).
 			entry["capabilities"] = map[string]interface{}{"tools": !md.NoTools, "input": input, "output": []string{"text"}}
-			if md.Reasoning && p.Kind != KindAnthropic {
+			// reasoningField is a Chat Completions setting; Responses streams reasoning as its own items
+			if md.Reasoning && p.Kind == KindOpenAI {
 				entry["compatibility"] = map[string]interface{}{"reasoningField": reasoningField(p.BaseURL)}
+			}
+			if variants := variantsForModel(p.Kind, md.ID, md.Efforts); len(variants) > 0 {
+				entry["variants"] = variants
 			}
 			models[md.ID] = entry
 		}
@@ -177,10 +289,104 @@ func (m *Manager) writeConfig() error {
 	if !lmstudioTaken {
 		cfg["disabled_providers"] = []string{"lmstudio"}
 	}
-	if servers, err := m.loadMcp(); err == nil && len(servers) > 0 {
+	servers, mcpErr := m.loadMcp()
+	if mcpErr != nil || servers == nil {
+		servers = map[string]json.RawMessage{}
+	}
+	// Teams members / Crew bots: their hidden agents, the shared team MCP server and the tool patterns denied to every
+	// other chat (crew.go); the user's own server of the same name wins
+	if crew, err := m.loadCrew(); err == nil {
+		mergeCrew(cfg, servers, crew)
+	}
+	if len(servers) > 0 {
 		cfg["mcp"] = map[string]interface{}{"servers": servers}
 	}
+	// skills and MCP servers turned off in the app: OpenCode's policies take a denied one out of every chat
+	var policies []map[string]string
+	for _, kind := range []string{"skill", "mcp"} {
+		for _, id := range m.loadTurnedOff(kind) {
+			policies = append(policies, map[string]string{"action": kind + ".use", "resource": id, "effect": "deny"})
+		}
+	}
+	if len(policies) > 0 {
+		cfg["policies"] = policies
+	}
 	return writePrivate(m.configPath(), cfg)
+}
+
+// Skills and MCP servers turned off in the app, kept in the bridge's config like the custom providers. OpenCode's
+// skill id is the skill's folder name; an MCP server is its name (the user's own config's servers too).
+
+func (m *Manager) turnedOffPath(kind string) string {
+	if kind == "mcp" {
+		return filepath.Join(m.dataDir(), "disabled_mcp.json")
+	}
+	return filepath.Join(m.dataDir(), "disabled_skills.json")
+}
+
+// loadTurnedOff reads the turned-off ids of [kind] (skill | mcp), sorted (the caller holds provMu).
+func (m *Manager) loadTurnedOff(kind string) []string {
+	data, err := os.ReadFile(m.turnedOffPath(kind))
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	if json.Unmarshal(data, &ids) != nil {
+		return nil
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (m *Manager) turnedOff(kind string) map[string]bool {
+	m.provMu.Lock()
+	defer m.provMu.Unlock()
+	out := map[string]bool{}
+	for _, id := range m.loadTurnedOff(kind) {
+		out[id] = true
+	}
+	return out
+}
+
+// setTurnedOff turns [id] of [kind] off or on for every OpenCode chat; a running server reloads its config.
+func (m *Manager) setTurnedOff(ctx context.Context, kind, id string, off bool) error {
+	m.provMu.Lock()
+	set := map[string]bool{}
+	for _, s := range m.loadTurnedOff(kind) {
+		set[s] = true
+	}
+	if set[id] == off {
+		m.provMu.Unlock()
+		return nil
+	}
+	if off {
+		set[id] = true
+	} else {
+		delete(set, id)
+	}
+	ids := make([]string, 0, len(set))
+	for s := range set {
+		ids = append(ids, s)
+	}
+	sort.Strings(ids)
+	err := writePrivate(m.turnedOffPath(kind), ids)
+	m.provMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := m.writeConfig(); err != nil {
+		return err
+	}
+	m.reloadQuietly(ctx)
+	return nil
+}
+
+// DisabledSkills is the set of skill ids turned off in the app.
+func (m *Manager) DisabledSkills() map[string]bool { return m.turnedOff("skill") }
+
+// SetSkillEnabled turns skill [id] off or on for every OpenCode chat.
+func (m *Manager) SetSkillEnabled(ctx context.Context, id string, enabled bool) error {
+	return m.setTurnedOff(ctx, "skill", id, !enabled)
 }
 
 // reasoningField is where an OpenAI-compatible endpoint streams a model's thinking: OpenRouter sends "reasoning",
@@ -276,8 +482,8 @@ func validate(p *CustomProvider) error {
 	if p.Kind == "" {
 		p.Kind = KindOpenAI
 	}
-	if p.Kind != KindOpenAI && p.Kind != KindAnthropic {
-		return errors.New(`kind must be "openai" or "anthropic"`)
+	if p.Kind != KindOpenAI && p.Kind != KindOpenAIResponses && p.Kind != KindAnthropic {
+		return errors.New(`kind must be "openai", "openai-responses" or "anthropic"`)
 	}
 	if p.Name == "" {
 		return errors.New("a name is required")
@@ -285,11 +491,19 @@ func validate(p *CustomProvider) error {
 	if !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
 		return errors.New("the base URL must start with http:// or https://")
 	}
+	if p.TimeoutSec < 0 {
+		p.TimeoutSec = 0
+	}
 	seen := map[string]bool{}
 	models := p.Models[:0]
 	for _, md := range p.Models {
 		md.ID = strings.TrimSpace(md.ID)
 		md.Name = strings.TrimSpace(md.Name)
+		md.Efforts = normalizeEfforts(md.Efforts)
+		md.Reasoning = md.Reasoning || hasThinkingEffort(md.Efforts)
+		if !md.Reasoning {
+			md.Efforts = nil
+		}
 		if md.ID == "" || seen[md.ID] {
 			continue
 		}
@@ -555,6 +769,9 @@ func (m *Manager) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	out := make([]fetchedModel, 0, len(list))
 	for _, f := range list {
 		f.caps.apply(&f.md)
+		if f.md.Reasoning && len(f.md.Efforts) == 0 {
+			f.md.Efforts = []string{"low", "medium", "high"}
+		}
 		out = append(out, fetchedModel{CustomModel: f.md, Detected: strings.Join(f.from, " + ")})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -585,8 +802,9 @@ func (m *Manager) loadMcp() (map[string]json.RawMessage, error) {
 
 var mcpNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
-// handleMcp: GET /api/opencode/mcp (the saved servers and OpenCode's live status), PUT /api/opencode/mcp/{name}
-// {"type":"remote","url":…,"headers":{…}} or {"type":"local","command":[…]}, DELETE /api/opencode/mcp/{name}.
+// handleMcp: GET /api/opencode/mcp (the saved servers, OpenCode's live status and the "off" names), PUT
+// /api/opencode/mcp/{name} {"type":"remote","url":…,"headers":{…}} or {"type":"local","command":[…]}, PATCH
+// /api/opencode/mcp/{name} {"enabled":bool} (any server, the user's own config's too), DELETE /api/opencode/mcp/{name}.
 func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request, name string) {
 	m.provMu.Lock()
 	servers, err := m.loadMcp()
@@ -597,7 +815,13 @@ func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request, name string)
 	}
 	switch {
 	case name == "" && r.Method == http.MethodGet:
-		resp := map[string]interface{}{"success": true, "servers": servers}
+		off := []string{}
+		for n := range m.turnedOff("mcp") {
+			off = append(off, n)
+		}
+		sort.Strings(off)
+		// a turned-off server is left out of OpenCode's live list: "off" tells the app it is there, but off
+		resp := map[string]interface{}{"success": true, "servers": servers, "off": off}
 		if m.Running() {
 			var live json.RawMessage
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -607,6 +831,20 @@ func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request, name string)
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)
+		return
+	case name != "" && r.Method == http.MethodPatch:
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "invalid JSON"})
+			return
+		}
+		if err := m.setTurnedOff(r.Context(), "mcp", name, !body.Enabled); err != nil {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 		return
 	case name != "" && r.Method == http.MethodPut:
 		if !mcpNameRe.MatchString(name) {
@@ -637,6 +875,11 @@ func (m *Manager) handleMcp(w http.ResponseWriter, r *http.Request, name string)
 		servers[name] = raw
 	case name != "" && r.Method == http.MethodDelete:
 		delete(servers, name)
+		// a removed server leaves no "off" behind
+		if err := m.setTurnedOff(r.Context(), "mcp", name, false); err != nil {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"success": false, "error": "method not allowed"})
 		return

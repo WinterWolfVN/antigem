@@ -5,7 +5,7 @@ import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
+import ai.antigem.SafeComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,10 +23,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import ai.antigem.ui.components.hiddenWhileOffscreen
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import ai.antigem.AppViewMode
 import ai.antigem.MainActivity
+import ai.antigem.data.daemon.IdeDaemonManager
+import ai.antigem.data.homescreen.HomeLinks
+import ai.antigem.data.service.AntiGemService
+import ai.antigem.data.service.BackgroundRecovery
 import ai.antigem.theme.GeminiTheme
 import ai.antigem.theme.isSystemInDarkThemeRobust
 import ai.antigem.ui.browser.BrowserScreen
@@ -34,21 +39,53 @@ import ai.antigem.ui.chat.ChatScreen
 import ai.antigem.ui.chat.ChatViewModel
 import ai.antigem.ui.chat.ChatViewModelHolder
 import ai.antigem.ui.components.LocalTerminalContent
+import ai.antigem.ui.components.pet.PetFloating
 import ai.antigem.ui.ide.IdeScreen
 
-class FloatingChatActivity : ComponentActivity() {
+class FloatingChatActivity : SafeComponentActivity() {
 
     private val chatViewModel: ChatViewModel by lazy { ChatViewModelHolder.get(application) }
+
+    /** The app text size this window started with (Settings → Appearance → App text size), and the saved one then. */
+    private var appFontScale = 1f
+    private var appFontScaleSaved = 1f
+
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(newBase)
+        appFontScaleSaved = ai.antigem.theme.AppFontScale.read(newBase)
+        appFontScale = ai.antigem.theme.AppFontScale.applyTo(this, newBase)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // the app text size was changed in the full app's Settings: start again with it
+        if (ai.antigem.theme.AppFontScale.read(this) != appFontScaleSaved) recreate()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AntiGemService.startForChatScreen(this)
+    }
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BackgroundRecovery.onUserOpened(this)
+        IdeDaemonManager.init(this)
+        if (savedInstanceState == null) openRequestedChat(intent)
+        PetFloating.attach(this, chatViewModel)
         enableEdgeToEdge()
         overridePendingTransition(0, 0)
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
         window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+
+        // Android 7-8 focus the first focusable view on their own, which inside Compose is the first text field (the
+        // Browser's address bar opens its search panel by itself). The content frame takes that focus instead (see MainActivity).
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) {
+            findViewById<android.view.View>(android.R.id.content).isFocusableInTouchMode = true
+        }
 
         setContent {
             val initialThemeMode = remember { chatViewModel.authPreferences.getThemeModeSync() }
@@ -60,6 +97,13 @@ class FloatingChatActivity : ComponentActivity() {
                 else -> isSystemDark
             }
 
+            // TalkBack on: small buttons get a 48dp touch target (LocalTalkBackOn; nothing changes while it's off)
+            val talkBackOnRoot = ai.antigem.ui.components.rememberTalkBackOn()
+            // chat messages divide the app text size out again (Settings → Appearance; see AppFontScale)
+            androidx.compose.runtime.CompositionLocalProvider(
+                ai.antigem.theme.LocalAppFontScale provides appFontScale,
+                ai.antigem.ui.components.LocalTalkBackOn provides talkBackOnRoot
+            ) {
             GeminiTheme(darkTheme = useDarkTheme) {
                 FloatingChatWindow(
                     viewModel = chatViewModel,
@@ -76,7 +120,20 @@ class FloatingChatActivity : ComponentActivity() {
                     }
                 )
             }
+            }
         }
+        // Guards Android's copy/paste bar bug (crash in LocalFloatingToolbarPopup), see SafeActionModeLayout
+        ai.antigem.ui.components.SafeActionModeLayout.wrapContent(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openRequestedChat(intent)
+    }
+
+    private fun openRequestedChat(intent: Intent) {
+        val target = HomeLinks.parse(intent.data) as? HomeLinks.Target.Chat ?: return
+        chatViewModel.openChatFromOutside(target.id, target.agent)
     }
 
     @Suppress("DEPRECATION")
@@ -172,6 +229,8 @@ fun FloatingChatWindow(
                                     alpha = if (isVisible) 1f else 0f
                                     translationX = if (isVisible) 0f else -20000f
                                 }
+                                // hidden: out of TalkBack's and the keyboard's reach (draws the same)
+                                .hiddenWhileOffscreen(currentViewMode == AppViewMode.CHAT)
                         ) {
                             ChatScreen(
                                 viewModel = viewModel,
@@ -193,6 +252,8 @@ fun FloatingChatWindow(
                                     alpha = if (isVisible) 1f else 0f
                                     translationX = if (isVisible) 0f else 20000f
                                 }
+                                // hidden: out of TalkBack's and the keyboard's reach (draws the same)
+                                .hiddenWhileOffscreen(currentViewMode == AppViewMode.IDE)
                         ) {
                             IdeScreen(
                                 viewModel = viewModel,
@@ -215,6 +276,8 @@ fun FloatingChatWindow(
                                     alpha = if (isVisible) 1f else 0f
                                     translationX = if (isVisible) 0f else 20000f
                                 }
+                                // hidden: out of TalkBack's and the keyboard's reach (draws the same)
+                                .hiddenWhileOffscreen(currentViewMode == AppViewMode.TERMINAL)
                         ) {
                             val terminalSessions by ai.antigem.data.local.LocalTerminalManager.sessions.collectAsState()
                             if (currentViewMode == AppViewMode.TERMINAL || (hasEverOpenedTerminal && terminalSessions.isNotEmpty())) {
@@ -239,6 +302,8 @@ fun FloatingChatWindow(
                                     alpha = if (isVisible) 1f else 0f
                                     translationX = if (isVisible) 0f else 20000f
                                 }
+                                // hidden: out of TalkBack's and the keyboard's reach (draws the same)
+                                .hiddenWhileOffscreen(currentViewMode == AppViewMode.BROWSER)
                         ) {
                             BrowserScreen(
                                 isVisible = currentViewMode == AppViewMode.BROWSER,

@@ -15,10 +15,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"gemini-server/pkg/procgroup"
 )
 
 const (
@@ -51,6 +54,8 @@ type SpawnOptions struct {
 	ResumeSessionAt string `json:"resume_session_at,omitempty"`
 	// Thinking is "on" or "off".
 	Thinking string `json:"thinking,omitempty"`
+	// Crew: a Teams member's / Crew bot's persona, own MCP servers and tool limits (crew.go); an empty key removes it.
+	Crew *CrewSpawn `json:"crew,omitempty"`
 }
 
 // Manager owns all Claude sessions of this bridge.
@@ -61,6 +66,7 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session
+	mcpMu    sync.Mutex // serializes edits of Claude's MCP config files
 
 	infoMu     sync.Mutex
 	infoCache  map[string]cachedValue // `initialize` by the folder it ran in (its project's skills and commands)
@@ -73,6 +79,9 @@ type Manager struct {
 
 	jobMu sync.Mutex
 	job   *cliJob
+
+	// subagentParents: subagent chat id → the session that ran it (see subagentParent)
+	subagentParents sync.Map
 }
 
 func NewManager(homeDir, defaultCwd, customBin string) *Manager {
@@ -87,6 +96,7 @@ func NewManager(homeDir, defaultCwd, customBin string) *Manager {
 		sessions:   make(map[string]*Session),
 	}
 	go m.reapLoop()
+	go m.trimInlineMedia()
 	return m
 }
 
@@ -108,6 +118,14 @@ func (m *Manager) ResolveBinary() (string, error) {
 		"/usr/local/bin/claude",
 		"/usr/bin/claude",
 	)
+	if runtime.GOOS == "windows" {
+		// the native installer's claude.exe (PATH may not have it yet)
+		candidates = append(candidates, filepath.Join(m.HomeDir, ".local", "bin", "claude.exe"))
+	}
+	if runtime.GOOS == "darwin" {
+		// Homebrew on Apple silicon; an editor started from the Dock often has it missing from PATH
+		candidates = append(candidates, "/opt/homebrew/bin/claude")
+	}
 	for _, c := range candidates {
 		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
 			return c, nil
@@ -244,8 +262,12 @@ type Session struct {
 	historyCut *string
 	// rewindPending: the rewind is cleared once this process gets its first prompt
 	rewindPending bool
+	// crewKey: the crew setup the live process was started with ("" = none)
+	crewKey string
 	// quietExit: the process is being stopped to restart on other settings (another provider), not an exit
 	quietExit bool
+	// attn: what this session tells the app's attention feed (attention.go)
+	attn attnState
 }
 
 // HistoryCut is the rewind point of the live process, if it was started at one.
@@ -301,6 +323,13 @@ func (s *Session) Configure(o SpawnOptions) {
 	if o.Thinking != "" {
 		s.opts.Thinking = o.Thinking
 	}
+	if o.Crew != nil {
+		if o.Crew.Key == "" {
+			s.opts.Crew = nil
+		} else {
+			s.opts.Crew = o.Crew
+		}
+	}
 }
 
 // Write sends one NDJSON line to the process, spawning it first if needed.
@@ -331,6 +360,9 @@ func (s *Session) Write(line []byte) error {
 			s.rewindPending = false
 			s.mgr.clearRewind(s.ID)
 		}
+	}
+	if head.Type == "control_response" || head.Type == "control_request" {
+		s.attnInputLocked(head.Type, line)
 	}
 	s.lastActivity = time.Now()
 	if _, err := s.stdin.Write(append(append([]byte{}, line...), '\n')); err != nil {
@@ -400,6 +432,13 @@ func (s *Session) spawnLocked() error {
 			args = append(args, "--add-dir", mem)
 		}
 	}
+	if s.opts.Crew != nil {
+		crew, err := s.mgr.crewArgs(s.ID, s.opts.Crew)
+		if err != nil {
+			return fmt.Errorf("crew setup: %w", err)
+		}
+		args = append(args, crew...)
+	}
 
 	transcript := s.mgr.FindTranscript(s.ID)
 	rewindAt, rewinding := s.mgr.rewindPoint(s.ID)
@@ -437,27 +476,33 @@ func (s *Session) spawnLocked() error {
 	}
 
 	cmd := exec.Command(bin, args...)
+	procgroup.HideConsole(cmd)
 	cmd.Dir = cwd
 	cmd.Env = os.Environ()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	// Output goes through io.Pipes, not StdoutPipe/StderrPipe: then cmd.Wait returns only after the output is copied,
+	// and wait() can let the readers finish before it reads stderrTail (StdoutPipe's read end is closed by Wait, which
+	// can drop the last stderr and the final result line). WaitDelay keeps a child that holds the output open from
+	// holding Wait up.
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
 		return fmt.Errorf("start claude: %w", err)
 	}
 	log.Printf("[claude] spawned session %s (pid %d) in %s: %s", s.ID, cmd.Process.Pid, cwd, strings.Join(args, " "))
 
 	s.cmd = cmd
 	s.stdin = stdin
+	s.crewKey = crewKeyOf(s.opts.Crew)
 	s.generation++
 	s.baseSeq += int64(len(s.lines))
 	s.lines = nil
@@ -472,9 +517,15 @@ func (s *Session) spawnLocked() error {
 	}
 	gen := s.generation
 
-	go s.readStderr(stderr)
-	go s.readStdout(stdout, gen)
-	go s.wait(cmd, gen)
+	readers := &sync.WaitGroup{}
+	readers.Add(2)
+	go func() { defer readers.Done(); s.readStderr(stderrR) }()
+	go func() { defer readers.Done(); s.readStdout(stdoutR, gen) }()
+	go s.wait(cmd, gen, func() {
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+		readers.Wait()
+	})
 
 	s.broadcastLocked(stateMessage(s.stateLocked(), "spawned", nil, ""))
 	return nil
@@ -526,6 +577,7 @@ func (s *Session) trackTurnLocked(line []byte) {
 	if json.Unmarshal(line, &head) != nil {
 		return
 	}
+	s.attnLineLocked(head.Type, head.State, line)
 	switch head.Type {
 	case "command_lifecycle":
 		s.sawLifecycle = true
@@ -548,7 +600,11 @@ func (s *Session) trackTurnLocked(line []byte) {
 }
 
 func (s *Session) recountTurnsLocked() {
+	was := s.pendingTurns > 0
 	s.pendingTurns = len(s.openCommands) + s.anonTurns
+	if busy := s.pendingTurns > 0; busy != was {
+		s.attnTurnEdgeLocked(busy)
+	}
 }
 
 // resetTurnsLocked forgets all prompts (a new process, or the process is gone).
@@ -577,8 +633,13 @@ func (s *Session) readStderr(r io.Reader) {
 	}
 }
 
-func (s *Session) wait(cmd *exec.Cmd, gen int) {
+// wait reports the process's exit. drain closes the output pipes and waits until the readers have handled all of it.
+func (s *Session) wait(cmd *exec.Cmd, gen int, drain func()) {
 	err := cmd.Wait()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the process exited cleanly; only a child kept the output open
+	}
+	drain()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if gen != s.generation {
@@ -601,6 +662,7 @@ func (s *Session) wait(cmd *exec.Cmd, gen int) {
 	}
 	s.cmd = nil
 	s.stdin = nil
+	s.attnExitLocked(event == "restarted", code, errText)
 	s.resetTurnsLocked()
 	// Everything this process produced is now in the transcript file; drop the buffer so a later attach
 	// does not replay it on top of the history.
@@ -634,6 +696,11 @@ func (s *Session) Kill() {
 		_ = stdin.Close()
 	}
 	if cmd != nil && cmd.Process != nil {
+		if runtime.GOOS == "windows" {
+			// no Interrupt there, and when claude is npm's claude.cmd only cmd.exe would die: kill the whole tree
+			procgroup.Terminate(cmd.Process.Pid, true)
+			return
+		}
 		_ = cmd.Process.Signal(os.Interrupt)
 		go func() {
 			time.Sleep(3 * time.Second)

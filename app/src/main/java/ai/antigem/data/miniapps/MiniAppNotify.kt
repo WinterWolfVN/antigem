@@ -134,12 +134,17 @@ object MiniAppNotify {
     fun show(context: Context, app: MiniApp, title: String, body: String, tag: String) =
         show(context, app, JSONObject().put("id", tag).put("title", title).put("body", body))
 
+    // signed: MiniAppLaunchActivity is exported (links from websites too), and only a real tap may be a notification event
     private fun launchIntent(context: Context, app: MiniApp, tag: String, action: String) =
-        Intent(context, MiniAppLaunchActivity::class.java)
-            .setAction(Intent.ACTION_VIEW)
-            .setData(Uri.parse("antigem-notif://${Uri.encode(app.id)}/${Uri.encode(tag)}/${Uri.encode(action)}"))
-            .putExtra(EXTRA_APP, app.id).putExtra(EXTRA_NOTIF, tag).putExtra(EXTRA_ACTION, action)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ai.antigem.data.security.AppIntentKey.sign(
+            context,
+            Intent(context, MiniAppLaunchActivity::class.java)
+                .setAction(Intent.ACTION_VIEW)
+                .setData(Uri.parse("antigem-notif://${Uri.encode(app.id)}/${Uri.encode(tag)}/${Uri.encode(action)}"))
+                .putExtra(EXTRA_APP, app.id).putExtra(EXTRA_NOTIF, tag).putExtra(EXTRA_ACTION, action)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            ai.antigem.data.security.AppIntentKey.miniAppNotification(app.id, tag, action)
+        )
 
     private fun broadcastIntent(context: Context, app: MiniApp, tag: String, action: String) =
         Intent(context, MiniAppNotificationReceiver::class.java)
@@ -224,7 +229,7 @@ object MiniAppNotify {
 
         // small icon: the app's own monochrome glyph if it has one, else AntiGem's
         val small = p.optString("smallIcon").takeIf { it.isNotBlank() }?.let { bitmap(context, app, it, 96) }
-        if (small != null) b.setSmallIcon(IconCompat.createWithBitmap(small)) else b.setSmallIcon(R.mipmap.ic_launcher)
+        if (small != null) b.setSmallIcon(IconCompat.createWithBitmap(small)) else b.setSmallIcon(R.drawable.ic_notif_antigem)
         val large = p.optString("icon").let { if (it.isBlank()) MiniApps.iconBitmap(app, 128) else bitmap(context, app, it, 256) }
         if (large != null) b.setLargeIcon(large)
         if (color != null) { b.color = color; b.setColorized(p.optBoolean("colorized")) }
@@ -304,7 +309,8 @@ object MiniAppNotify {
                 val pi = if (reply != null && reply != false || !a.optBoolean("open", true))
                     PendingIntent.getBroadcast(context, actionReq, broadcastIntent(context, app, tag, aid), flags(mutable = reply != null && reply != false))
                 else PendingIntent.getActivity(context, actionReq, launchIntent(context, app, tag, aid), flags())
-                val builder = NotificationCompat.Action.Builder(0, label, pi)
+                // buttons and replies run the app's code: from the lock screen only after unlocking (Android 12+)
+                val builder = NotificationCompat.Action.Builder(0, label, pi).setAuthenticationRequired(true)
                 if (reply != null && reply != false) {
                     builder.addRemoteInput(RemoteInput.Builder(REPLY_KEY).setLabel((reply as? JSONObject)?.optString("placeholder")?.ifBlank { null } ?: label).build())
                     builder.setAllowGeneratedReplies(true)

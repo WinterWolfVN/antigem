@@ -1,5 +1,6 @@
 package ai.antigem.data.local.chroot
 
+import ai.antigem.data.local.waitForCompat
 import ai.antigem.data.preferences.AuthPreferences
 import android.content.Context
 import android.net.ConnectivityManager
@@ -101,6 +102,8 @@ object ChrootManager {
             _activePath.value = active?.takeIf { a -> list.any { it.path == a } }
             initialized = true
         }
+        // a chroot left running by the last app process (or entered by a terminal only) follows the network too
+        if (isActive(appContext)) watchDns(appContext)
     }
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -151,6 +154,18 @@ object ChrootManager {
         val auth = AuthPreferences(context)
         auth.setEnvironmentType(ENV_TERMUX)
         auth.applyLocalRuntimeUrls(chroot = false)
+    }
+
+    /**
+     * The normal build has no Linux bridge, so the chroot can't run in it, and Settings doesn't offer it there. When
+     * the normal APK was installed over the chroot one, the phone goes back to AntiGem's own environment (once, at
+     * app start) instead of trying a chroot that can never start. The chroot and its files stay as they are, for when
+     * the chroot build is installed again.
+     */
+    fun leaveIfNotInThisBuild(context: Context) {
+        if (ai.antigem.BuildConfig.HAS_CHROOT || !AuthPreferences(context).isChrootModeSync()) return
+        Log.i(TAG, "this build has no Ubuntu chroot: the phone runs on AntiGem's environment again")
+        runBlocking { useTermux(context) }
     }
 
     fun setSelected(context: Context, path: String) {
@@ -311,7 +326,7 @@ object ChrootManager {
         } catch (e: IOException) {
             stdinError = e.message
         }
-        val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        val finished = process.waitForCompat(timeoutMs, TimeUnit.MILLISECONDS)
         if (!finished) {
             process.destroy()
             tOut.join(1000); tErr.join(1000)
@@ -328,7 +343,7 @@ object ChrootManager {
         try {
             val p = ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start()
             val text = withTimeoutOrNull(60_000L) { p.inputStream.bufferedReader().readText() }
-            p.waitFor(5, TimeUnit.SECONDS)
+            p.waitForCompat(5, TimeUnit.SECONDS)
             text?.trim()?.lines()?.lastOrNull()?.trim() == "0"
         } catch (_: Exception) {
             false
@@ -448,8 +463,61 @@ object ChrootManager {
         emptyList()
     }
 
+    /** glibc reads only the first 3 nameserver lines: at most 2 of the phone's, so a public one always stays. */
     private fun dnsArg(context: Context): String =
-        (androidDns(context) + listOf("1.1.1.1", "8.8.8.8")).distinct().take(4).joinToString(",")
+        (androidDns(context).take(2) + listOf("1.1.1.1", "8.8.8.8")).distinct().take(3).joinToString(",")
+
+    // ------------------------------------------------------------------ DNS that follows the phone's network
+
+    /** "<rootfs>|<servers>" last written to resolv.conf (by start or a network change). */
+    @Volatile
+    private var dnsWritten: String? = null
+    private var dnsWatch: ConnectivityManager.NetworkCallback? = null
+    private var dnsJob: kotlinx.coroutines.Job? = null
+    /** Its own lock: ChrootManager's (held by linuxBridgeFile while it unpacks) must not stall the network thread. */
+    private val dnsLock = Any()
+
+    /**
+     * Rewrites the chroot's resolv.conf when the phone's default network changes (Wi-Fi, mobile data, a VPN), so a
+     * running chroot does not keep asking the last network's DNS servers until it is restarted. Registered once.
+     */
+    fun watchDns(context: Context) {
+        synchronized(dnsLock) {
+            if (dnsWatch != null) return
+            val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) = scheduleDnsRefresh(context.applicationContext)
+                override fun onLinkPropertiesChanged(network: android.net.Network, lp: android.net.LinkProperties) =
+                    scheduleDnsRefresh(context.applicationContext)
+            }
+            if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) dnsWatch = cb
+        }
+    }
+
+    /** A network switch sends several callbacks: one rewrite a second after the last. */
+    private fun scheduleDnsRefresh(context: Context) {
+        synchronized(dnsLock) {
+            dnsJob?.cancel()
+            dnsJob = scope.launch {
+                kotlinx.coroutines.delay(1_000L)
+                refreshDns(context)
+            }
+        }
+    }
+
+    /**
+     * Writes the phone's current DNS servers into the active chroot's resolv.conf, only when they changed since the
+     * last write (no root call otherwise). A custom DNS (chroot.conf) is left alone by chrootctl.
+     */
+    suspend fun refreshDns(context: Context) {
+        if (!isActive(context)) return
+        val install = activeInstall(context) ?: return
+        val dns = dnsArg(context)
+        val key = "${install.path}|$dns"
+        if (key == dnsWritten) return
+        val r = runCtl(context, listOf("dns", "--root", install.path, "--dns", dns), timeoutMs = 20_000L)
+        if (r.ok) dnsWritten = key else Log.w(TAG, "DNS refresh failed: ${r.message()}")
+    }
 
     private fun tzArg(): String? = java.util.TimeZone.getDefault().id.takeIf { Regex("^[A-Za-z0-9_+/-]{1,64}$").matches(it) }
 
@@ -476,7 +544,9 @@ object ChrootManager {
                 Log.w(TAG, "uid migration failed: ${r.message()}")
             }
         }
-        val args = mutableListOf("start", "--root", install.path, "--dns", dnsArg(context))
+        watchDns(context)
+        val dns = dnsArg(context)
+        val args = mutableListOf("start", "--root", install.path, "--dns", dns)
         tzArg()?.let { args += listOf("--tz", it) }
         if (withBridge) {
             val bridge = linuxBridgeFile(context) ?: return StartResult(false,
@@ -485,6 +555,7 @@ object ChrootManager {
             args += listOf("--bridge", bridge.absolutePath)
         }
         val r = runCtl(context, args, onLine = onLine, timeoutMs = 60_000L)
+        if (r.ok) dnsWritten = "${install.path}|$dns"
         val v = r.values()
         return StartResult(r.ok, if (r.ok) "started" else r.message(), v["bridge"] == "updated", v["bridge_pid"]?.toIntOrNull())
     }

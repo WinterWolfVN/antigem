@@ -117,18 +117,32 @@ fun GeminiTheme(
     }
 
     // the app language (Settings → Language, or language_mcp): a new value redraws every screen once in the new
-    // language, keeping its state; a right-to-left language turns the layout around
+    // language, keeping its state; the layout direction always follows the app language (never the phone's system RTL)
     val languageVersion = ai.antigem.i18n.LanguageManager.version
     val rtl = ai.antigem.i18n.LanguageManager.isRtl
-    val provided = buildList {
-        add(LocalIsDarkTheme provides darkTheme)
-        add(ai.antigem.i18n.LocalLanguageVersion provides languageVersion)
-        if (rtl) add(androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl)
-    }.toTypedArray()
-    CompositionLocalProvider(*provided) {
+    if (!view.isInEditMode) {
+        SideEffect { ai.antigem.i18n.syncViewLayoutDirection(view, rtl) }
+    }
+    // Compose's own copies (selected text, text fields) skip text too big for the clipboard instead of crashing
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val platformClipboard = androidx.compose.ui.platform.LocalClipboard.current
+    val safeClipboard = androidx.compose.runtime.remember(context, platformClipboard) {
+        if (platformClipboard is ai.antigem.data.clipboard.SafeComposeClipboard) platformClipboard
+        else ai.antigem.data.clipboard.SafeComposeClipboard(context, platformClipboard)
+    }
+    val layoutDirection = ai.antigem.i18n.appLayoutDirection(rtl)
+    // the theme's font, for the few themes that have one (TEST, see ThemeExtras)
+    val themeId = ThemeManager.themeFor(darkTheme).id
+    val typography = androidx.compose.runtime.remember(themeId) { ThemeExtras.typographyFor(themeId) }
+    CompositionLocalProvider(
+        LocalIsDarkTheme provides darkTheme,
+        ai.antigem.i18n.LocalLanguageVersion provides languageVersion,
+        androidx.compose.ui.platform.LocalClipboard provides safeClipboard,
+        androidx.compose.ui.platform.LocalLayoutDirection provides layoutDirection
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
-            typography = Typography,
+            typography = typography,
             content = content
         )
     }

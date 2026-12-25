@@ -3,7 +3,7 @@ package ai.antigem.ui.miniapps
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import ai.antigem.SafeComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
@@ -17,7 +17,7 @@ import ai.antigem.theme.ThemeManager
  * WhatsApp, Telegram, Gmail, Files, a browser's downloads or AntiGem's own file explorer (or sharing one to
  * "Mini app") opens this over the app it came from: install / update screen, then Open / Done.
  */
-class MiniAppInstallActivity : ComponentActivity() {
+class MiniAppInstallActivity : SafeComponentActivity() {
     private var source by mutableStateOf<InstallSource?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -26,8 +26,10 @@ class MiniAppInstallActivity : ComponentActivity() {
         if (source == null) { finish(); return }
         val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         setContent {
-            MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
-                source?.let { s -> key(s) { PackageInstaller(s) { finish() } } }
+            ai.antigem.i18n.ProvideAppLanguageDirection {
+                MaterialTheme(colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(dark))) {
+                    source?.let { s -> key(s) { PackageInstaller(s) { finish() } } }
+                }
             }
         }
     }
@@ -44,15 +46,14 @@ class MiniAppInstallActivity : ComponentActivity() {
             Intent.ACTION_SEND -> i.getParcelableExtra(Intent.EXTRA_STREAM)
             else -> null
         }
-        return uri?.takeIf { it.scheme == "content" || it.scheme == "file" && !isPrivate(it) }?.let { InstallSource.FromUri(it) }
+        if (uri == null || (uri.scheme != "content" && uri.scheme != "file")) return null
+        // another app can't point the installer at AntiGem's own private files (file:// or AntiGem's own providers)
+        if (!ai.antigem.data.files.IncomingUriGuard.allowed(this, i, uri)) {
+            ai.antigem.data.files.IncomingUriGuard.toastRefused(this)
+            return null
+        }
+        return InstallSource.FromUri(uri)
     }
-
-    /** Another app can't point the installer at AntiGem's own private files with a file:// path. */
-    private fun isPrivate(uri: Uri): Boolean = runCatching {
-        val path = java.io.File(uri.path ?: return true).canonicalPath
-        val own = java.io.File(applicationInfo.dataDir).canonicalPath
-        path == own || path.startsWith(own + "/")
-    }.getOrDefault(true)
 
     override fun finish() {
         super.finish()

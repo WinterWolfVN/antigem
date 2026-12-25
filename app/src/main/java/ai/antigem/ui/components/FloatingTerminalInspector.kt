@@ -1,8 +1,6 @@
 package ai.antigem.ui.components
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
+import ai.antigem.data.clipboard.SafeClipboard
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -454,10 +452,10 @@ private fun TerminalInspectorDialogContent(
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
+                            focusedTextColor = ai.antigem.theme.AppColors.onTerminal(Color.White),
+                            unfocusedTextColor = ai.antigem.theme.AppColors.onTerminal(Color.White),
                             focusedBorderColor = ClaudeTerracotta,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.15f),
+                            unfocusedBorderColor = ai.antigem.theme.AppColors.onTerminal(Color.White.copy(alpha = 0.15f)),
                             focusedContainerColor = ai.antigem.theme.AppColors.terminalBg,
                             unfocusedContainerColor = ai.antigem.theme.AppColors.terminalBg
                         )
@@ -598,10 +596,7 @@ private fun TerminalCommandCard(
 
                 IconButton(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("Output", command.output)
-                        clipboard.setPrimaryClip(clip)
-                        Toast.makeText(context, L.components.floatingTerminalInspector.outputCopied, Toast.LENGTH_SHORT).show()
+                        if (SafeClipboard.copy(context, "Output", command.output)) Toast.makeText(context, L.components.floatingTerminalInspector.outputCopied, Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier.size(22.dp)
                 ) {
@@ -636,7 +631,7 @@ private fun TerminalCommandCard(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        color = ai.antigem.theme.AppColors.editorText,
+                        color = ai.antigem.theme.AppColors.onTerminal(ai.antigem.theme.AppColors.editorText),
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())

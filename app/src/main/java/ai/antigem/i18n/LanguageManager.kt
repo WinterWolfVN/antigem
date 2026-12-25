@@ -48,7 +48,8 @@ object LanguageManager {
     /** Community languages' ids: "repo." + their pack id (user ids never have a dot, see [freeId]). */
     const val REPO_PREFIX = "repo."
     // "AGL2": tables cached by builds before the key index fix were empty, so they are not read again
-    private const val CACHE_MAGIC = 0x41474C32
+    // "AGL3": tables cached before ProtectedTexts still hold translated security texts, so they are rebuilt once
+    private const val CACHE_MAGIC = 0x41474C33
 
     // ------------------------------------------------------------------ data
 
@@ -133,6 +134,9 @@ object LanguageManager {
         private set
     /** The current language is written right to left. */
     var isRtl by mutableStateOf(false)
+        private set
+    /** Developer options → Pseudo-language: every text accented and longer (not saved: off after a restart). */
+    var pseudo by mutableStateOf(false)
         private set
     /** Every language with its progress; filled by [refreshList] (off the main thread). */
     var languages by mutableStateOf<List<Info>>(emptyList())
@@ -336,6 +340,7 @@ object LanguageManager {
 
     /** Shows the app in [id] (English: [ENGLISH]); false when it can't be loaded. */
     fun apply(id: String): Boolean {
+        pseudo = false
         val ok = if (id == ENGLISH) {
             I18n.table = null
             I18n.pluralOf = { if (it == 1) I18n.ONE else I18n.OTHER }
@@ -366,10 +371,65 @@ object LanguageManager {
 
     private class Table(val table: Array<Any?>, val code: String, val rtl: Boolean)
 
+    /**
+     * Developer options → Pseudo-language: every text of [L] shown accented, in brackets and about a third longer
+     * ("[Šéţţîñĝš ·····]"), so a text still in plain English is one that isn't in en.json yet, and a cut bracket is a
+     * layout too tight for longer languages. {placeholders} stay as they are. Off: the language picked before.
+     */
+    fun showPseudo(on: Boolean) {
+        if (on == pseudo) return
+        if (on) {
+            val src = source()
+            I18n.table = Array(L.COUNT) { i ->
+                when (val v = src.values.getOrNull(i)) {
+                    is Map<*, *> -> Array(I18n.PLURAL_FORMS.size) { f -> (v[I18n.PLURAL_FORMS[f]] as? String)?.let(::pseudoText) }
+                    is String -> pseudoText(v)
+                    else -> null
+                }
+            }
+            I18n.pluralOf = { if (it == 1) I18n.ONE else I18n.OTHER }
+            pseudo = true
+        } else {
+            pseudo = false
+            if (currentId == ENGLISH || !activate(currentId)) {
+                I18n.table = null
+                I18n.pluralOf = { if (it == 1) I18n.ONE else I18n.OTHER }
+            }
+        }
+        refreshNow()
+    }
+
+    private const val PSEUDO_FROM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    private const val PSEUDO_TO = "åƀçđéƒĝĥîĵķłɱñöþǫŕšţûṽŵẋýžÅƁÇĐÉƑĜĤÎĴĶŁṀÑÖÞǪŔŠŢÛṼŴẊÝŽ"
+
+    private fun pseudoText(text: String): String {
+        if (text.isEmpty()) return text
+        val out = StringBuilder(text.length * 3 / 2 + 4).append('[')
+        var inPlaceholder = false
+        var letters = 0
+        for (c in text) {
+            when {
+                c == '{' -> { inPlaceholder = true; out.append(c) }
+                c == '}' -> { inPlaceholder = false; out.append(c) }
+                inPlaceholder -> out.append(c)
+                else -> {
+                    val k = PSEUDO_FROM.indexOf(c)
+                    if (k >= 0) { out.append(PSEUDO_TO[k]); letters++ } else out.append(c)
+                }
+            }
+        }
+        // about a third longer, like German or Finnish
+        val pad = (letters + 2) / 3
+        if (pad > 0) out.append(' ').append("·".repeat(pad))
+        return out.append(']').toString()
+    }
+
     private fun buildTable(lang: Language, src: Source): Array<Any?> {
         check(src.keys.size == L.COUNT) { "en.json has ${src.keys.size} texts, the app ${L.COUNT}" }
         val t = arrayOfNulls<Any?>(L.COUNT)
         lang.strings.forEach { (k, v) ->
+            // security texts (Allow / Deny, permission and approval screens) always show the app's own English
+            if (k in ProtectedTexts.KEYS) return@forEach
             val i = src.index[k] ?: return@forEach
             // a file from elsewhere (downloaded, built for another app version) can have a text that doesn't fit: English shows
             if (lang.readOnly && checkText(src, i, v) != null) return@forEach
@@ -553,6 +613,7 @@ object LanguageManager {
         )
         save(updated)
         if (currentId == id) {
+            pseudo = false
             I18n.table = buildTable(updated, src)
             I18n.pluralOf = pluralRule(updated.code)
             isRtl = updated.rtl
@@ -804,18 +865,33 @@ object LanguageManager {
     // ------------------------------------------------------------------ the language agents reply in
 
     /** "" (not set), [AI_REPLY_APP] (follow the app's language) or a language name like "Nepali". */
-    fun chooseAiReply(value: String) {
-        aiReply = value.trim()
+    /**
+     * A language name that may go into every chat's context: letters (any script, with their marks), spaces and "-",
+     * at most 40 characters. No newlines or punctuation, so it can't carry instructions for the agents.
+     */
+    private val languageName = Regex("^[\\p{L}\\p{M}][\\p{L}\\p{M} -]{0,39}$")
+
+    fun isValidAiReplyLanguage(value: String): Boolean = languageName.matches(value.trim())
+
+    /** False (nothing changed) for a language name that isn't [isValidAiReplyLanguage]. */
+    fun chooseAiReply(value: String): Boolean {
+        val v = value.trim()
+        if (v.isNotEmpty() && v != AI_REPLY_APP && !isValidAiReplyLanguage(v)) return false
+        aiReply = v
         prefs?.edit()?.putString("ai_reply", aiReply)?.apply()
+        return true
     }
 
     /** The language every chat is told to reply in, or null (the agent picks, normally the user's). */
     fun aiReplyLanguage(): String? = when (val v = aiReply) {
         "" -> null
         AI_REPLY_APP -> if (currentId == ENGLISH) null else load(currentId)?.let { l ->
-            if (l.nativeName.isNotBlank() && !l.nativeName.equals(l.name, true)) "${l.name} (${l.nativeName})" else l.name
+            // a language's names come from its file (custom languages too): only a clean name goes into the context
+            val name = l.name.takeIf { isValidAiReplyLanguage(it) } ?: return@let null
+            if (l.nativeName.isNotBlank() && !l.nativeName.equals(name, true) && isValidAiReplyLanguage(l.nativeName)) "$name (${l.nativeName.trim()})" else name
         }
-        else -> v
+        // a value saved before names were checked is ignored when it isn't a clean name
+        else -> v.takeIf { isValidAiReplyLanguage(it) }
     }
 
     /** The part of the app context that tells agents the reply language, or null. */

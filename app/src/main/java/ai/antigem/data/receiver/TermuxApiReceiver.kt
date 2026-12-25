@@ -3,11 +3,13 @@ package ai.antigem.data.receiver
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -20,6 +22,8 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.view.Gravity
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import ai.antigem.R
@@ -43,6 +47,9 @@ class TermuxApiReceiver : BroadcastReceiver() {
         private const val TAG = "TermuxApiReceiver"
         private const val API_NOTIFICATION_CHANNEL_ID = "antigem_termux_api_notifications"
         private var ttsInstance: TextToSpeech? = null
+        private var ttsReady = false
+        // the latest text sent while the engine is still starting (QUEUE_FLUSH: a newer text replaces it)
+        private var ttsPendingText: String? = null
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -83,10 +90,29 @@ class TermuxApiReceiver : BroadcastReceiver() {
         val text = intent.getStringExtra("text") ?: intent.getStringExtra("message") ?: intent.getStringExtra("content") ?: return
         val isShort = intent.getBooleanExtra("short", false)
         val duration = if (isShort) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+        // termux-toast -b / -c / -g, with Termux:API's defaults (gray, white, middle); a bad color falls back to the default
+        val background = toastColor(intent.getStringExtra("background"), Color.GRAY)
+        val textColor = toastColor(intent.getStringExtra("text_color"), Color.WHITE)
+        val gravity = when (intent.getStringExtra("gravity")?.trim()?.lowercase()) {
+            "top" -> Gravity.TOP
+            "bottom" -> Gravity.BOTTOM
+            else -> Gravity.CENTER
+        }
         Handler(Looper.getMainLooper()).post {
-            Toast.makeText(context, text, duration).show()
+            val toast = Toast.makeText(context, text, duration)
+            // styled like Termux:API does it (the app targets SDK 28, so the toast's own view is there on every Android)
+            @Suppress("DEPRECATION")
+            toast.view?.let { v ->
+                v.background?.mutate()?.colorFilter = PorterDuffColorFilter(background, PorterDuff.Mode.SRC_IN)
+                v.findViewById<TextView>(android.R.id.message)?.setTextColor(textColor)
+            }
+            toast.setGravity(gravity, 0, 0)
+            toast.show()
         }
     }
+
+    private fun toastColor(value: String?, default: Int): Int =
+        value?.trim()?.takeIf { it.isNotEmpty() }?.let { runCatching { Color.parseColor(it) }.getOrNull() } ?: default
 
     private fun handleVibrate(context: Context, intent: Intent) {
         val durationMs = intent.getIntExtra("duration_ms", intent.getIntExtra("duration", 1000)).toLong()
@@ -115,9 +141,8 @@ class TermuxApiReceiver : BroadcastReceiver() {
         Handler(Looper.getMainLooper()).post {
             try {
                 val targetContext = ai.antigem.MainActivity.currentInstance ?: context
-                val clipboard = targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = ClipData.newPlainText("Termux Clipboard", text)
-                clipboard?.setPrimaryClip(clip)
+                // too big for the clipboard: SafeClipboard shows the error and nothing is copied
+                ai.antigem.data.clipboard.SafeClipboard.copy(targetContext, "Termux Clipboard", text)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed setting clipboard: ${e.message}")
             }
@@ -130,7 +155,10 @@ class TermuxApiReceiver : BroadcastReceiver() {
                 val targetContext = ai.antigem.MainActivity.currentInstance ?: context
                 val clipboard = targetContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val clip = clipboard?.primaryClip
-                val text = if (clip != null && clip.itemCount > 0) {
+                // a secret copied from Private Space: the terminal (and any agent in it) gets nothing
+                val text = if (ai.antigem.data.privatespace.PrivateSpace.isPrivateClip(clip?.description)) {
+                    ""
+                } else if (clip != null && clip.itemCount > 0) {
                     clip.getItemAt(0)?.coerceToText(targetContext)?.toString() ?: ""
                 } else {
                     ""
@@ -166,12 +194,27 @@ class TermuxApiReceiver : BroadcastReceiver() {
         val text = intent.getStringExtra("text") ?: intent.getStringExtra("message") ?: return
         Handler(Looper.getMainLooper()).post {
             if (ttsInstance == null) {
-                ttsInstance = TextToSpeech(context.applicationContext) { status ->
+                ttsPendingText = text
+                var initFailed = false
+                val engine = TextToSpeech(context.applicationContext) { status ->
+                    val pending = ttsPendingText
+                    ttsPendingText = null
                     if (status == TextToSpeech.SUCCESS) {
+                        ttsReady = true
                         ttsInstance?.language = Locale.getDefault()
-                        ttsInstance?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "termux_tts")
+                        pending?.let { ttsInstance?.speak(it, TextToSpeech.QUEUE_FLUSH, null, "termux_tts") }
+                    } else {
+                        initFailed = true
+                        // drop the failed engine so the next call starts a new one
+                        runCatching { ttsInstance?.shutdown() }
+                        ttsInstance = null
                     }
                 }
+                // with no TTS engine installed, onInit(ERROR) runs inside the constructor, before ttsInstance is set:
+                // shut that engine down here instead of keeping a dead instance
+                if (initFailed) runCatching { engine.shutdown() } else ttsInstance = engine
+            } else if (!ttsReady) {
+                ttsPendingText = text
             } else {
                 ttsInstance?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "termux_tts")
             }
@@ -196,7 +239,7 @@ class TermuxApiReceiver : BroadcastReceiver() {
         val notification = NotificationCompat.Builder(context, API_NOTIFICATION_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(content)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notif_antigem)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
